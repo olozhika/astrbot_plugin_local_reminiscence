@@ -94,7 +94,7 @@
   "m2_random_events": {
     "description": "回忆匹配 - 返回随机事件数量",
     "type": "int",
-    "hint": "从排序后的事件中另选择随机__个事件返回。",
+    "hint": "先用 MMR 从排序后的候选中选出最多 6 条多样性候选池，再从中随机选择 __ 个事件返回。",
     "default": 2
   },
   "auto_recall_probability": {
@@ -106,8 +106,8 @@
   "auto_recall_threshold": {
     "description": "自动触发记忆最低相关度",
     "type": "float",
-    "hint": "自动检索记忆时，只有相关度高于此值的事件才会被注入 (0-100)。",
-    "default": 45.0
+    "hint": "查询级弃权阈值 (0-100)。含中文查询比较 dense_top1 + 0.75 * FTS_top1；纯非中文查询或 FTS 不可用时比较 dense_top1 与阈值减 10。通过后注入整个混合候选池。",
+    "default": 66.0
   },
   "encourage_deep_recall": {
     "description": "是否鼓励AI进行深度回忆",

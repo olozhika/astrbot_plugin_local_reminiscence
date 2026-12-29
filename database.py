@@ -2,16 +2,162 @@ import re
 import sqlite3
 import json
 import logging
+import jieba
 from contextlib import contextmanager
-from typing import List
+from typing import List, Optional
 from .models import DailySummary
 
 logger = logging.getLogger(__name__)
+
+# 英文停用词。这些词在查询和文档中都很常见，进入 BM25 会制造噪声。
+_EN_STOPWORDS = {
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "but",
+    "of",
+    "in",
+    "on",
+    "at",
+    "to",
+    "for",
+    "with",
+    "from",
+    "by",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "have",
+    "has",
+    "had",
+    "do",
+    "does",
+    "did",
+    "will",
+    "would",
+    "could",
+    "should",
+    "can",
+    "may",
+    "might",
+    "shall",
+    "i",
+    "you",
+    "he",
+    "she",
+    "it",
+    "we",
+    "they",
+    "me",
+    "him",
+    "her",
+    "us",
+    "them",
+    "my",
+    "your",
+    "his",
+    "its",
+    "our",
+    "their",
+    "this",
+    "that",
+    "these",
+    "those",
+    "as",
+    "not",
+    "no",
+    "if",
+    "then",
+    "than",
+    "so",
+    "such",
+    "there",
+    "here",
+    "what",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "when",
+    "where",
+    "why",
+    "how",
+    "about",
+    "into",
+    "over",
+    "under",
+    "again",
+    "more",
+    "most",
+    "some",
+    "any",
+    "all",
+    "both",
+    "each",
+    "few",
+    "other",
+    "own",
+    "same",
+    "too",
+    "very",
+    "just",
+    "also",
+    "s",
+    "t",
+    "d",
+    "ll",
+    "m",
+    "re",
+    "ve",
+    "y",
+}
+
+
+def tokenize_for_fts(text: str) -> List[str]:
+    """用 jieba 预分词，并过滤标点、单字符 ASCII 与英文停用词。"""
+    tokens: List[str] = []
+    for raw in jieba.lcut((text or "").lower()):
+        tok = raw.strip()
+        if not tok:
+            continue
+        # 纯标点/空白 token 不进入索引
+        if not any(ch.isalnum() for ch in tok):
+            continue
+        # 单字符 ASCII（单字母、单数字、标点）信息量太低
+        if len(tok) == 1 and tok.isascii():
+            continue
+        if tok in _EN_STOPWORDS:
+            continue
+        tokens.append(tok)
+    return tokens
+
+
+def build_fts_match_query(text: str) -> Optional[str]:
+    """把查询文本转成 FTS5 MATCH 表达式（去重、加引号、OR 连接）。"""
+    tokens = tokenize_for_fts(text)
+    seen = set()
+    quoted = []
+    for tok in tokens:
+        if tok in seen:
+            continue
+        seen.add(tok)
+        escaped = tok.replace('"', '""')
+        quoted.append(f'"{escaped}"')
+    if not quoted:
+        return None
+    return " OR ".join(quoted)
 
 
 class MemoryDB:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        self._fts_enabled = False
         self._init_db()
 
     @staticmethod
@@ -168,7 +314,124 @@ class MemoryDB:
                     ),
                 ],
             )
+
+            # 事件全文检索索引：jieba 预分词后写入 FTS5，供混合检索使用。
+            try:
+                cursor.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
+                        event_id UNINDEXED,
+                        tokens
+                    )
+                    """
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError as e:
+                logger.warning(
+                    "[APLR] 当前 SQLite 不支持 FTS5，混合检索将退回 dense: %s", e
+                )
+                self._fts_enabled = False
+
+            if self._fts_enabled:
+                self._ensure_fts_index(cursor)
+
             conn.commit()
+
+    def _ensure_fts_index(self, cursor):
+        """启动时检查 FTS 索引与 events 表是否一致，不一致则全量重建。"""
+        try:
+            event_count = cursor.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            fts_count = cursor.execute("SELECT COUNT(*) FROM event_fts").fetchone()[0]
+            needs_rebuild = event_count != fts_count
+            if not needs_rebuild and event_count:
+                missing = cursor.execute(
+                    """
+                    SELECT 1 FROM events e
+                    LEFT JOIN event_fts f ON f.event_id = e.event_id
+                    WHERE f.event_id IS NULL
+                    LIMIT 1
+                    """
+                ).fetchone()
+                orphan = cursor.execute(
+                    """
+                    SELECT 1 FROM event_fts f
+                    LEFT JOIN events e ON e.event_id = f.event_id
+                    WHERE e.event_id IS NULL
+                    LIMIT 1
+                    """
+                ).fetchone()
+                needs_rebuild = missing is not None or orphan is not None
+            if not needs_rebuild:
+                return
+            cursor.execute("DELETE FROM event_fts")
+            rows = cursor.execute("SELECT event_id, narrative FROM events").fetchall()
+            for row in rows:
+                tokens = " ".join(tokenize_for_fts(row["narrative"]))
+                cursor.execute(
+                    "INSERT INTO event_fts(event_id, tokens) VALUES (?, ?)",
+                    (row["event_id"], tokens),
+                )
+            logger.info("[APLR] 已重建事件 FTS 索引: %d 条", len(rows))
+        except sqlite3.Error as e:
+            self._fts_enabled = False
+            logger.warning(
+                "[APLR] 检查或重建事件 FTS 索引失败，混合检索退回 dense: %s", e
+            )
+
+    def _replace_fts_event(self, cursor, event_id: str, narrative: str):
+        if not self._fts_enabled:
+            return
+        try:
+            cursor.execute("DELETE FROM event_fts WHERE event_id = ?", (event_id,))
+            tokens = " ".join(tokenize_for_fts(narrative))
+            cursor.execute(
+                "INSERT INTO event_fts(event_id, tokens) VALUES (?, ?)",
+                (event_id, tokens),
+            )
+        except sqlite3.Error as e:
+            logger.warning("[APLR] 更新事件 FTS 索引失败 (%s): %s", event_id, e)
+
+    def _delete_fts_events(self, cursor, event_ids: List[str]):
+        if not self._fts_enabled or not event_ids:
+            return
+        try:
+            placeholders = ",".join(["?"] * len(event_ids))
+            cursor.execute(
+                f"DELETE FROM event_fts WHERE event_id IN ({placeholders})",
+                event_ids,
+            )
+        except sqlite3.Error as e:
+            logger.warning("[APLR] 删除事件 FTS 索引失败: %s", e)
+
+    def search_event_fts(self, query: str, limit: int = 50) -> Optional[List[tuple]]:
+        """按 BM25 检索事件，返回 ``[(event_id, 正数 bm25 分数), ...]``。
+
+        FTS 不可用、查询无有效词项或查询异常时返回 ``None``，调用方退回纯 dense。
+        """
+        if not self._fts_enabled:
+            return None
+        match_query = build_fts_match_query(query)
+        if not match_query:
+            return None
+        try:
+            with self._get_conn() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT event_id, -bm25(event_fts) AS score
+                    FROM event_fts
+                    WHERE event_fts MATCH ?
+                    ORDER BY bm25(event_fts)
+                    LIMIT ?
+                    """,
+                    (match_query, limit),
+                )
+                return [
+                    (row["event_id"], float(row["score"])) for row in cursor.fetchall()
+                ]
+        except sqlite3.Error as e:
+            logger.warning("[APLR] FTS 检索失败，退回 dense: %s", e)
+            return None
 
     @contextmanager
     def _get_conn(self):
@@ -389,6 +652,7 @@ class MemoryDB:
                         event.reflection,
                     ),
                 )
+                self._replace_fts_event(cursor, event.event_id, event.narrative)
                 for tag_name in event.tags:
                     cursor.execute(
                         "INSERT OR IGNORE INTO tags (name) VALUES (?)", (tag_name,)
@@ -541,6 +805,9 @@ class MemoryDB:
                     f"DELETE FROM event_relations WHERE source_event_id IN ({placeholders}) OR target_event_id IN ({placeholders})",
                     deleted_event_ids + deleted_event_ids,
                 )
+
+                # 删除事件全文索引
+                self._delete_fts_events(cursor, deleted_event_ids)
 
                 # 6. 删除事件本身
                 cursor.execute("DELETE FROM events WHERE date = ?", (date,))

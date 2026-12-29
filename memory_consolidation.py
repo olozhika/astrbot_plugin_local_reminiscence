@@ -104,6 +104,24 @@ class ThematicConsolidator:
         hybrid_matrix = np.maximum(0, base_distances - keyword_rewards)
         return hybrid_matrix
 
+    def _get_event_vector_map(self, events: List[dict]) -> Dict[str, np.ndarray]:
+        """读取事件向量（按 event_id 聚合分块并归一化），缺失时用文本编码兜底。"""
+        if not events:
+            return {}
+        event_ids = [e["event_id"] for e in events]
+        fallback_texts = {
+            e["event_id"]: e.get("narrative", "") for e in events
+        }
+        vectors = self.vector_db.get_event_vectors(
+            event_ids, fallback_texts=fallback_texts
+        )
+        missing = [eid for eid in event_ids if eid not in vectors]
+        if missing:
+            logger.warning(
+                f"[APLR] 有 {len(missing)} 个事件仍缺少向量，聚类时跳过这些事件。"
+            )
+        return vectors
+
     async def big_consolidation(self, target_min=15, target_max=35):
         """全局重聚类（大固化）"""
         logger.info("[APLR] 开始执行全局记忆固化（大固化）...")
@@ -119,18 +137,19 @@ class ThematicConsolidator:
             )
             return
 
+        # 2. 获取向量（分块向量按事件聚合，兼容旧格式向量）
+        vector_map = self._get_event_vector_map(events)
+        events = [e for e in events if e["event_id"] in vector_map]
+        if len(events) < target_min:
+            logger.info(
+                f"[APLR] 有向量的事件数量不足 ({len(events)} < {target_min})，跳过固化。"
+            )
+            return
         event_ids = [e["event_id"] for e in events]
         pure_narratives = [e["narrative"] for e in events]
-
-        # 2. 获取向量
-        collection = self.vector_db.client.get_collection("events")
-        res = collection.get(ids=event_ids, include=["embeddings"])
-
-        # 建立 ID 到向量的映射
-        id_to_embedding = {
-            res["ids"][i]: res["embeddings"][i] for i in range(len(res["ids"]))
-        }
-        embeddings = np.array([id_to_embedding[eid] for eid in event_ids])
+        embeddings = np.stack([vector_map[eid] for eid in event_ids]).astype(
+            np.float32
+        )
         embeddings = normalize(embeddings)
 
         # 3. 提取关键词
@@ -217,6 +236,10 @@ class ThematicConsolidator:
             cluster_event_ids = [event_ids[i] for i in indices]
             cluster_embeddings = embeddings[indices]
             centroid = np.mean(cluster_embeddings, axis=0).astype(np.float32)
+            centroid_norm = float(np.linalg.norm(centroid))
+            if centroid_norm == 0:
+                continue
+            centroid = centroid / centroid_norm
 
             # 提取主题关键词 (仅使用过滤后的关键词，统计文档频率)
             theme_word_counts = Counter()
@@ -272,13 +295,21 @@ class ThematicConsolidator:
             logger.info("[APLR] 尚未执行过大固化，跳过增量更新。")
             return
 
-        # 建立 theme_id 到向量的映射
-        theme_id_to_centroid = {
-            themes_data["ids"][i]: np.array(
-                themes_data["embeddings"][i], dtype=np.float32
-            )
-            for i in range(len(themes_data["ids"]))
-        }
+        # 建立 theme_id 到单位向量的映射（兼容历史未归一化质心）
+        theme_id_to_centroid = {}
+        theme_embeddings = themes_data.get("embeddings")
+        if theme_embeddings is None:
+            theme_embeddings = []
+        for tid, emb in zip(themes_data["ids"], theme_embeddings):
+            if emb is None:
+                continue
+            vec = np.asarray(emb, dtype=np.float32)
+            norm = float(np.linalg.norm(vec))
+            if norm > 0:
+                theme_id_to_centroid[tid] = vec / norm
+        if not theme_id_to_centroid:
+            logger.info("[APLR] 主题向量为空，跳过增量更新。")
+            return
 
         threshold_str = self.db.get_consolidation_config("last_threshold")
         threshold = float(threshold_str) if threshold_str else 0.5
@@ -287,12 +318,7 @@ class ThematicConsolidator:
         stopwords_str = self.db.get_consolidation_config("global_high_freq_words")
         global_stopwords = set(json.loads(stopwords_str)) if stopwords_str else set()
 
-        event_ids = [e["event_id"] for e in unthemed_events]
-        collection = self.vector_db.client.get_collection("events")
-        res = collection.get(ids=event_ids, include=["embeddings"])
-        id_to_embedding = {
-            res["ids"][i]: res["embeddings"][i] for i in range(len(res["ids"]))
-        }
+        id_to_embedding = self._get_event_vector_map(unthemed_events)
 
         # 建立 theme_id 到关键词的映射 (从 SQL 读取)
         sql_themes = {
@@ -300,24 +326,28 @@ class ThematicConsolidator:
             for t in self.db.get_all_thematic_memories()
         }
 
-        affected_themes = set()
         for ev in unthemed_events:
             eid = ev["event_id"]
-            emb = np.array(id_to_embedding[eid], dtype=np.float32)
-            emb = normalize(emb.reshape(1, -1))[0]
+            raw_emb = id_to_embedding.get(eid)
+            if raw_emb is None:
+                continue
+            emb = np.asarray(raw_emb, dtype=np.float32)
+            norm = float(np.linalg.norm(emb))
+            if norm == 0:
+                continue
+            emb = emb / norm
 
-            # 使用向量库查询最接近的主题
-            query_res = theme_collection.query(
-                query_embeddings=[emb.tolist()], n_results=1
-            )
+            # 直接按真实余弦选最接近的主题，避免 Chroma L2 距离受质心范数影响
+            best_theme_id = None
+            best_sim = -1.0
+            for tid, centroid in theme_id_to_centroid.items():
+                sim = float(np.dot(emb, centroid))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_theme_id = tid
 
-            if query_res["ids"] and query_res["ids"][0]:
-                best_theme_id = query_res["ids"][0][0]
-                centroid = theme_id_to_centroid.get(best_theme_id)
-                if centroid is None:
-                    continue
-
-                dist = 1.0 - np.dot(emb, centroid)
+            if best_theme_id is not None:
+                dist = 1.0 - best_sim
 
                 # 关键词加成
                 theme_keys = set(sql_themes.get(best_theme_id, []))
@@ -375,33 +405,38 @@ class ThematicConsolidator:
                 if summary:
                     self.db.update_theme_summary(theme_id, summary, event_count)
 
-                    # 同步更新向量数据库中的重心
+                    # 同步更新向量数据库中的重心（按 event_id 聚合分块并归一化）
                     try:
-                        event_collection = self.vector_db.client.get_collection(
-                            "events"
-                        )
                         t_event_ids = [te["event_id"] for te in events]
-                        res = event_collection.get(
-                            ids=t_event_ids, include=["embeddings"]
+                        event_vectors = self.vector_db.get_event_vectors(
+                            t_event_ids,
+                            fallback_texts={
+                                te["event_id"]: te.get("narrative", "")
+                                for te in events
+                            },
                         )
-                        if (
-                            res.get("embeddings") is not None
-                            and len(res["embeddings"]) > 0
-                        ):
-                            embs = np.array(res["embeddings"], dtype=np.float32)
-                            new_centroid = np.mean(embs, axis=0)
-
-                            theme_collection = (
-                                self.vector_db.client.get_or_create_collection("themes")
+                        if event_vectors:
+                            new_centroid = np.mean(
+                                np.stack(list(event_vectors.values())).astype(
+                                    np.float32
+                                ),
+                                axis=0,
                             )
-                            theme_collection.upsert(
-                                ids=[theme_id],
-                                embeddings=[new_centroid.tolist()],
-                                metadatas=[{"type": "theme"}],
-                            )
-                            logger.info(
-                                f"[APLR] 主题 {theme_id} 的重心向量已随总结同步更新。"
-                            )
+                            norm = float(np.linalg.norm(new_centroid))
+                            if norm > 0:
+                                new_centroid = new_centroid / norm
+                                self.vector_db.add_themes(
+                                    [
+                                        {
+                                            "theme_id": theme_id,
+                                            "centroid": new_centroid.tolist(),
+                                            "summary": summary,
+                                        }
+                                    ]
+                                )
+                                logger.info(
+                                    f"[APLR] 主题 {theme_id} 的重心向量已随总结同步更新。"
+                                )
                     except Exception as ve:
                         logger.error(f"[APLR] 更新主题 {theme_id} 向量失败: {ve}")
 

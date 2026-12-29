@@ -36,9 +36,17 @@ import subprocess
 import sys
 import numpy as np
 
+# 自指代词：句子里出现这些词时，说明用户在问与说话人本人有关的经历，
+# 此时才把说话人作为检索信号附加到查询上。
+# 与向量化时的替换规则保持一致，用 (?<!自) 排除“自我”这类复合词；
+# 但不排除“我们”，因为“我们”同样是自指，需要触发门控。
+_SELF_REFERENCE = re.compile(r"(?<!自)我|咱们|咱")
+# 查询是否包含中文字符；纯非中文查询不走 FTS 组合门控。
+_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
 
 @register(
-    "local_reminiscence", "olozhika", "基于定时总结和向量化的本地记忆插件", "1.4.2"
+    "local_reminiscence", "olozhika", "基于定时总结和向量化的本地记忆插件", "1.4.3"
 )
 class LocalReminiscencePlugin(Star):
     _bg_tasks = []
@@ -54,6 +62,24 @@ class LocalReminiscencePlugin(Star):
         super().__init__(context)
         self.context = context
         self.config = config if config else {}
+
+        # 兼容旧版默认配置：v1.4.3 把 auto_recall_threshold 的语义从“逐条过滤”
+        # 改为“查询级组合阈值”，默认值从 45.0 提到 66.0。旧配置文件中保留的
+        # 45.0 在新语义下会导致门控几乎不弃权，检测到该旧默认值时自动迁移。
+        try:
+            threshold_val = self.config.get("auto_recall_threshold", 66.0)
+            if isinstance(threshold_val, (int, float)) and abs(
+                float(threshold_val) - 45.0
+            ) < 1e-6:
+                self.config["auto_recall_threshold"] = 66.0
+                save_config = getattr(self.config, "save_config", None)
+                if callable(save_config):
+                    save_config()
+                logger.info(
+                    "[APLR] 检测到旧版 auto_recall_threshold=45.0，已自动迁移为 66.0"
+                )
+        except Exception as e:
+            logger.warning(f"[APLR] 自动迁移 auto_recall_threshold 失败: {e}")
 
         # 预先获取离线模式和镜像设置，确保后续操作（包括依赖检查）尊重这些设置
         def to_bool(value, default=False):
@@ -202,6 +228,7 @@ class LocalReminiscencePlugin(Star):
             offline_mode=self.offline_mode,
             ai_name=self.ai_name,
             idle_timeout=self.config.get("model_idle_timeout", -1),
+            db=self.db,
         )
 
         # 启动背景检测任务并且管理旧任务防止热重载重复运行
@@ -237,6 +264,27 @@ class LocalReminiscencePlugin(Star):
             self._auto_summary_check_loop(), name="APLR_auto_summary_check"
         )
         self.__class__._bg_tasks.extend([t1, t2])
+
+        # 启动时检测旧格式事件向量（v1.4.3 之前 id 直接是 event_id 且无 metadata）
+        # 或缺失向量的事件，发现后在后台自动重建为分块格式，不需要手动执行
+        # vectorize all。
+        try:
+            legacy_count = self.vector_db.count_legacy_event_vectors()
+            missing_count = (
+                self._count_missing_event_vectors() if legacy_count == 0 else 0
+            )
+            if legacy_count > 0 or missing_count > 0:
+                logger.info(
+                    f"[APLR] 检测到 {legacy_count} 条旧格式向量、{missing_count} 条缺失向量，"
+                    "后台自动重新向量化全部事件..."
+                )
+                t3 = asyncio.create_task(
+                    self._auto_repair_event_vectors(),
+                    name="APLR_auto_repair_event_vectors",
+                )
+                self.__class__._bg_tasks.append(t3)
+        except Exception as _e:
+            logger.warning(f"[APLR] 启动时检查向量格式失败: {_e}")
 
         # 延迟初始化固化器，因为需要 LLM 函数
         self.consolidator = None
@@ -512,7 +560,7 @@ class LocalReminiscencePlugin(Star):
             return True
         return unified_id in target_list
 
-    def _open_core_db_readonly(self, db_path) -> "sqlite3.Connection":
+    def _open_core_db_readonly(self, db_path):
         """Open a read-only sqlite3 connection to the AstrBot core database.
 
         The core database runs in WAL mode, and the main AstrBot process holds
@@ -529,12 +577,12 @@ class LocalReminiscencePlugin(Star):
         2. Immutable URI mode (``immutable=1``) — bypasses WAL entirely, reads
            only the main ``.db`` file. May miss uncheckpointed WAL data, but
            for historical daily summaries this is acceptable.
-        3. Copy the ``.db`` (and ``-wal`` if present) to a temp file and read
-           the copy — fully decouples from the main process's locks.
+        3. Copy the ``.db`` (and ``-wal``/``-shm`` if present) to a temp file
+           and read the copy — fully decouples from the main process's locks.
 
-        Returns an open ``sqlite3.Connection``. The caller is responsible for
-        closing it. If the connection was opened from a temp copy, it is stored
-        in ``conn._aplr_temp_copy`` so the caller can clean it up.
+        Returns ``(conn, tmp_path)`` where ``tmp_path`` is ``None`` unless the
+        connection was opened from a temp copy. The caller must pass both to
+        ``_close_core_db_conn`` so the temp copy can be cleaned up.
         """
         import sqlite3
         import tempfile
@@ -548,7 +596,7 @@ class LocalReminiscencePlugin(Star):
         try:
             conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=35)
             conn.execute("SELECT 1").fetchone()
-            return conn
+            return conn, None
         except Exception as e1:
             logger.warning(
                 f"[APLR] read-only DB open failed ({e1}), trying immutable mode..."
@@ -559,7 +607,7 @@ class LocalReminiscencePlugin(Star):
             conn = sqlite3.connect(f"file:{p}?immutable=1", uri=True)
             conn.execute("SELECT 1").fetchone()
             logger.info("[APLR] Opened core DB in immutable mode (bypassing WAL).")
-            return conn
+            return conn, None
         except Exception as e2:
             logger.warning(
                 f"[APLR] immutable DB open failed ({e2}), trying copy strategy..."
@@ -583,31 +631,30 @@ class LocalReminiscencePlugin(Star):
             conn.execute("SELECT 1").fetchone()
         except Exception as e3:
             conn.close()
-            tmp_db.unlink(missing_ok=True)
+            self._close_core_db_conn(None, tmp_db)
             raise RuntimeError(f"❌ 无法读取核心数据库 (tried ro/immutable/copy): {e3}")
-        conn._aplr_temp_copy = tmp_db
         logger.info(f"[APLR] Opened core DB from temp copy: {tmp_db}")
-        return conn
+        return conn, tmp_db
 
     @staticmethod
-    def _close_core_db_conn(conn):
+    def _close_core_db_conn(conn, tmp_path=None):
         """Close a connection opened by _open_core_db_readonly and clean up temp copy."""
-        if conn is None:
-            return
-        tmp = getattr(conn, "_aplr_temp_copy", None)
-        try:
-            conn.close()
-        except Exception:
-            pass
-        if tmp:
+        if conn is not None:
             try:
-                tmp.unlink(missing_ok=True)
+                conn.close()
             except Exception:
                 pass
-            wal = Path(str(tmp) + "-wal")
-            shm = Path(str(tmp) + "-shm")
-            wal.unlink(missing_ok=True)
-            shm.unlink(missing_ok=True)
+        if tmp_path:
+            tmp = Path(tmp_path)
+            for path in (
+                tmp,
+                Path(str(tmp) + "-wal"),
+                Path(str(tmp) + "-shm"),
+            ):
+                try:
+                    path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def _get_effective_user_ids(self, date_str: str = None) -> List[str]:
         """获取需要导出的实际会话ID列表，当配置为['all']时自动检索所有用户的ID"""
@@ -638,13 +685,13 @@ class LocalReminiscencePlugin(Star):
             try:
                 core_db_path = self.core_db_path
                 if core_db_path.exists():
-                    conn = self._open_core_db_readonly(core_db_path)
+                    conn, tmp_db = self._open_core_db_readonly(core_db_path)
                     try:
                         cursor = conn.cursor()
                         cursor.execute("SELECT DISTINCT user_id FROM conversations")
                         db_user_ids = [row[0] for row in cursor.fetchall() if row[0]]
                     finally:
-                        self._close_core_db_conn(conn)
+                        self._close_core_db_conn(conn, tmp_db)
                     for db_uid in db_user_ids:
                         # 为了避免带有冒号的真正 ID 与从文件名解析的下划线 ID 重复，
                         # 如果发现它的规范化下划线版本已在列表中，先将其移除，然后追加带冒号的真实 ID
@@ -1421,18 +1468,24 @@ class LocalReminiscencePlugin(Star):
             keywords = ["之前", "记得", "回忆", "想起", "以前", "过去", "曾经"]
 
             auto_recall_prob = self.config.get("auto_recall_probability", 0.3)
-            auto_recall_threshold = self.config.get("auto_recall_threshold", 40.0)
+            auto_recall_threshold = self.config.get("auto_recall_threshold", 66.0)
 
             # 命中关键词或概率触发
             hit_keyword = any(kw in clean_message for kw in keywords)
             hit_prob = random.random() <= auto_recall_prob
 
             if hit_keyword or hit_prob:
-                # 构造检索词：用户名: 用户发言
-                if current_nickname:
-                    search_query = f"{current_nickname}: {clean_message}"
-                else:
-                    search_query = clean_message
+                # 结构化说话人信号。只在用户自指（我/我们/咱们）时附上说话人标记，
+                # 且用后缀「（说话人X）」而不是「X: 」前缀。实测无条件前缀会把
+                # 非本人目标的 r@10 从 0.667 拉到 0.400，加自指门控后不降，
+                # 本人目标从 0.680 提到 0.760。
+                search_query = clean_message
+                if (
+                    current_nickname
+                    and not str(current_nickname).isdigit()
+                    and _SELF_REFERENCE.search(clean_message)
+                ):
+                    search_query = f"{clean_message}（说话人{current_nickname}）"
 
                 logger.debug(f"[APLR] 触发记忆检索，检索词: {search_query}")
 
@@ -1440,29 +1493,54 @@ class LocalReminiscencePlugin(Star):
                 m1 = self.config.get("m1_top_events", 3)
                 m2 = self.config.get("m2_random_events", 2)
 
-                search_results = self.vector_db.search_events(search_query, top_n=top_n)
-                if search_results:
+                search_results, search_meta = self.vector_db.search_events_with_meta(
+                    search_query, top_n=top_n, lexical_query=clean_message
+                )
+
+                # 查询级弃权门控：含中文查询用 dense + FTS 组合分；
+                # 纯非中文查询或 FTS 不可用时退回 dense 阈值（比组合阈值低 10）。
+                dense_top1 = search_meta.get("dense_top1", 0.0)
+                fts_top1 = search_meta.get("fts_top1", 0.0)
+                fts_available = search_meta.get("fts_available", False)
+                if fts_available and _CJK_CHAR.search(clean_message):
+                    gate_ok = dense_top1 + 0.75 * fts_top1 >= auto_recall_threshold
+                else:
+                    gate_ok = dense_top1 >= max(0.0, auto_recall_threshold - 10.0)
+
+                if gate_ok and search_results:
+                    # 门控通过后保留整个混合候选池，不再逐条过滤 dense 分数
+                    event_map = {
+                        ev["event_id"]: ev
+                        for ev in self.db.get_events_by_ids(
+                            [res["event_id"] for res in search_results]
+                        )
+                    }
                     full_events = []
                     for res in search_results:
-                        if res["relevance"] >= auto_recall_threshold:
-                            ev = self.db.get_event_by_id(res["event_id"])
-                            if ev:
-                                ev["relevance"] = res["relevance"]
-                                full_events.append(ev)
+                        ev = event_map.get(res["event_id"])
+                        if ev:
+                            ev["relevance"] = res["relevance"]
+                            full_events.append(ev)
 
                     if full_events:
-                        ranked_events = self._rank_events(full_events, search_query)
+                        ranked_events = self._rank_events(full_events, clean_message)
                         selected_events = ranked_events[:m1]
                         remaining = ranked_events[m1:]
                         if remaining and m2 > 0:
-                            selected_events.extend(
-                                random.sample(remaining, min(len(remaining), m2))
+                            extra_events = self._select_mmr_then_random(
+                                selected_events,
+                                remaining,
+                                m2,
+                                lambda ev: "event",
+                                lambda ev: ev["event_id"],
+                                lambda ev: ev.get("narrative", ""),
                             )
+                            selected_events.extend(extra_events)
 
                         if selected_events:
                             # 强化记忆
                             re_intensity = self.config.get(
-                                "reinforcement_intensity", 1.0
+                                "reinforcement_intensity", 0.0
                             )
                             if re_intensity > 0:
                                 event_ids = [ev["event_id"] for ev in selected_events]
@@ -2099,27 +2177,10 @@ class LocalReminiscencePlugin(Star):
                 self.vector_db.delete_themes(themes_to_del)
 
             if themes_to_up:
-                event_collection = self.vector_db.client.get_collection("events")
-                theme_collection = self.vector_db.theme_collection
-                for theme_id in themes_to_up:
-                    theme_events = self.db.get_events_by_theme(theme_id)
-                    if theme_events:
-                        t_event_ids = [te["event_id"] for te in theme_events]
-                        try:
-                            res = event_collection.get(
-                                ids=t_event_ids, include=["embeddings"]
-                            )
-                            embeddings = res.get("embeddings")
-                            if embeddings is not None and len(embeddings) > 0:
-                                embs = np.array(embeddings, dtype=np.float32)
-                                centroid = np.mean(embs, axis=0)
-                                theme_collection.upsert(
-                                    ids=[theme_id], embeddings=[centroid.tolist()]
-                                )
-                        except Exception as theme_vec_err:
-                            logger.error(
-                                f"[APLR] 重新计算受影响主题 {theme_id} 的重心向量失败: {theme_vec_err}"
-                            )
+                updated_themes = self._recompute_theme_centroids(themes_to_up)
+                logger.info(
+                    f"[APLR] 已重新计算 {updated_themes}/{len(themes_to_up)} 个受影响主题的重心向量"
+                )
 
             deleted_files_count = 0
             if self.dialog_folder.exists() and self.dialog_folder.is_dir():
@@ -2184,48 +2245,17 @@ class LocalReminiscencePlugin(Star):
                         )
 
                 # 4. 向量化主题 (现场计算重心)
-                all_themes = self.db.get_all_thematic_memories()
-                themes_to_add = []
+                theme_count = 0
                 theme_error = None
-                if all_themes:
-                    try:
-                        for t in all_themes:
-                            theme_id = t["theme_id"]
-                            # 获取该主题下的所有事件 ID
-                            theme_events = self.db.get_events_by_theme(theme_id)
-                            if not theme_events:
-                                continue
-
-                            t_event_ids = [te["event_id"] for te in theme_events]
-                            # 从向量库获取这些事件的向量
-                            res = self.vector_db.collection.get(
-                                ids=t_event_ids, include=["embeddings"]
-                            )
-                            embeddings = res.get("embeddings")
-                            if embeddings is not None and len(embeddings) > 0:
-                                # 计算重心
-                                embs = np.array(embeddings, dtype=np.float32)
-                                centroid = np.mean(embs, axis=0)
-                                themes_to_add.append(
-                                    {
-                                        "theme_id": theme_id,
-                                        "centroid": centroid.tolist(),
-                                        "summary": t["summary"],
-                                    }
-                                )
-
-                        if themes_to_add:
-                            self.vector_db.add_themes(themes_to_add)
-                            logger.info(
-                                f"[APLR] 已重新计算并向量化 {len(themes_to_add)} 个主题。"
-                            )
-                    except Exception as theme_e:
-                        theme_error = str(theme_e)
-                        logger.error(f"[APLR] 主题向量化失败: {theme_e}")
+                try:
+                    theme_count = self._recompute_theme_centroids()
+                except Exception as theme_e:
+                    theme_error = str(theme_e)
+                    logger.error(f"[APLR] 主题向量化失败: {theme_e}")
 
                 msg = f"✅ 已成功重新向量化全部 {total} 个事件"
-                if themes_to_add:
-                    msg += f" 和 {len(themes_to_add)} 个主题"
+                if theme_count:
+                    msg += f" 和 {theme_count} 个主题"
                 if theme_error:
                     msg += f"。\n⚠️ 主题向量化过程出现异常（已跳过，不影响事件检索）：{theme_error}"
                 yield event.plain_result(msg)
@@ -2255,6 +2285,123 @@ class LocalReminiscencePlugin(Star):
         except Exception as e:
             logger.error(f"向量化失败: {e}")
             yield event.plain_result(f"❌ 向量化失败: {e}")
+
+    def _recompute_theme_centroids(self, theme_ids: List[str] = None) -> int:
+        """按当前分块事件向量重算主题质心并写入向量库，返回处理的主题数。
+
+        指定 theme_ids 时只重算这些主题；否则重算全部主题。
+        """
+        all_themes = self.db.get_all_thematic_memories()
+        if not all_themes:
+            return 0
+        if theme_ids is not None:
+            wanted = set(theme_ids)
+            all_themes = [t for t in all_themes if t["theme_id"] in wanted]
+        themes_to_add = []
+        for t in all_themes:
+            theme_id = t["theme_id"]
+            theme_events = self.db.get_events_by_theme(theme_id)
+            if not theme_events:
+                continue
+            t_event_ids = [te["event_id"] for te in theme_events]
+            fallback_texts = {
+                te["event_id"]: te.get("narrative", "") for te in theme_events
+            }
+            # 分块后一个事件对应多个向量，统一走 VectorDB 的分块聚合入口；
+            # 返回的是每个事件归一化后的表示向量。
+            event_vectors = self.vector_db.get_event_vectors(
+                t_event_ids, fallback_texts=fallback_texts
+            )
+            if not event_vectors:
+                continue
+            centroid = np.mean(
+                np.stack(list(event_vectors.values())).astype(np.float32), axis=0
+            )
+            centroid_norm = float(np.linalg.norm(centroid))
+            if centroid_norm == 0:
+                continue
+            centroid = centroid / centroid_norm
+            themes_to_add.append(
+                {
+                    "theme_id": theme_id,
+                    "centroid": centroid.tolist(),
+                    "summary": t["summary"],
+                }
+            )
+        if themes_to_add:
+            self.vector_db.add_themes(themes_to_add)
+            logger.info(f"[APLR] 已重新计算并向量化 {len(themes_to_add)} 个主题。")
+        return len(themes_to_add)
+
+    def _prune_orphan_event_vectors(self, valid_event_ids: set) -> int:
+        """删除数据库里已经没有对应事件的残留向量（含旧格式孤儿向量）。"""
+        res = self.vector_db.collection.get(include=["metadatas"])
+        ids = res.get("ids") or []
+        metadatas = res.get("metadatas") or [None] * len(ids)
+        to_delete = []
+        for vid, meta in zip(ids, metadatas):
+            eid = (meta or {}).get("event_id") or vid.split("::")[0]
+            if eid not in valid_event_ids:
+                to_delete.append(vid)
+        if to_delete:
+            self.vector_db.collection.delete(ids=to_delete)
+        return len(to_delete)
+
+    def _count_missing_event_vectors(self) -> int:
+        """统计数据库里存在但向量库没有任何向量的事件数。"""
+        try:
+            event_ids = {ev["event_id"] for ev in self.db.get_all_events()}
+            if not event_ids:
+                return 0
+            metas = (
+                self.vector_db.collection.get(include=["metadatas"]).get("metadatas")
+                or []
+            )
+        except Exception:
+            return 0
+        present = {
+            (m or {}).get("event_id") for m in metas if (m or {}).get("event_id")
+        }
+        return len(event_ids - present)
+
+    async def _auto_repair_event_vectors(self):
+        """启动时把旧格式或缺失的事件向量原地重建为分块向量。
+
+        不先清空向量库：每个事件批次调用 add_events，它会先删掉该事件的旧向量
+        再写入分块向量。迁移期间旧事件依然可检索；如果中途失败，剩余的旧向量
+        或缺失向量会在下次启动时再次触发重建。
+        """
+        try:
+            all_events = self.db.get_all_events()
+            if not all_events:
+                return
+            total = len(all_events)
+            batch_size = 50
+            for i in range(0, total, batch_size):
+                batch = all_events[i : i + batch_size]
+                await asyncio.to_thread(self.vector_db.add_events, batch)
+                if i % 100 == 0 or i + batch_size >= total:
+                    logger.info(
+                        f"[APLR] 事件向量自动重建进度: {min(i + batch_size, total)}/{total}"
+                    )
+
+            # 清理数据库里已不存在的事件对应的残留向量
+            valid_ids = {ev["event_id"] for ev in all_events}
+            pruned = await asyncio.to_thread(
+                self._prune_orphan_event_vectors, valid_ids
+            )
+
+            # 主题质心改为基于分块向量重算
+            theme_count = await asyncio.to_thread(self._recompute_theme_centroids)
+            logger.info(
+                f"[APLR] 事件向量自动重建完成: {total} 个事件, "
+                f"{theme_count} 个主题, 清理 {pruned} 条残留向量。"
+            )
+        except Exception as e:
+            logger.error(
+                f"[APLR] 事件向量自动重建失败，下次启动将重试: {e}",
+                exc_info=True,
+            )
 
     @aplr_maintenance_group.command("backfill_node_relations")
     async def backfill_node_relations_command(self, event: AstrMessageEvent):
@@ -2913,7 +3060,10 @@ class LocalReminiscencePlugin(Star):
             search_query = re.sub(pattern, self.ai_name, query)
 
         search_results = self.vector_db.search_all(
-            search_query, top_n_events=top_n, top_n_themes=5
+            search_query,
+            top_n_events=top_n,
+            top_n_themes=5,
+            lexical_query=query,
         )
         if not search_results:
             return "暂时没有找到相关的记忆呢。"
@@ -2922,8 +3072,13 @@ class LocalReminiscencePlugin(Star):
         candidates = []
         now = datetime.now().date()
 
-        # 预处理关键词权重用于事件评分
-        query_terms = set([word for word in jieba.lcut(search_query) if len(word) > 1])
+        # 批量取事件，避免检索循环里逐条 SQLite 往返
+        event_ids = [res["id"] for res in search_results if res["type"] == "event"]
+        event_map = {ev["event_id"]: ev for ev in self.db.get_events_by_ids(event_ids)}
+        # 关键词权重按候选事件集计算，与 _rank_events 保持一致
+        word_weights = self._compute_word_weights(
+            list(event_map.values()), search_query
+        )
 
         for res in search_results:
             rid = res["id"]
@@ -2931,11 +3086,10 @@ class LocalReminiscencePlugin(Star):
             rtype = res["type"]
 
             if rtype == "event":
-                ev = self.db.get_event_by_id(rid)
+                ev = event_map.get(rid)
                 if ev:
-                    # 计算事件综合得分 (参考 _rank_events 逻辑)
                     score = self._calculate_single_event_score(
-                        ev, relevance, query_terms, now
+                        ev, relevance, word_weights, now
                     )
                     candidates.append({"type": "event", "score": score, "data": ev})
             elif rtype == "theme":
@@ -2946,6 +3100,9 @@ class LocalReminiscencePlugin(Star):
                     theme_score = self._calculate_theme_score(
                         theme, theme_events, relevance, now
                     )
+                    # 空主题没有内容，不参与竞争
+                    if theme_score <= 0:
+                        continue
                     candidates.append(
                         {"type": "theme", "score": theme_score, "data": theme}
                     )
@@ -2960,7 +3117,23 @@ class LocalReminiscencePlugin(Star):
         selected_items = candidates[:m1]
         remaining = candidates[m1:]
         if remaining and m2 > 0:
-            selected_items.extend(random.sample(remaining, min(len(remaining), m2)))
+            extra_items = self._select_mmr_then_random(
+                selected_items,
+                remaining,
+                m2,
+                lambda item: item["type"],
+                lambda item: (
+                    item["data"]["event_id"]
+                    if item["type"] == "event"
+                    else item["data"]["theme_id"]
+                ),
+                lambda item: (
+                    item["data"].get("narrative", "")
+                    if item["type"] == "event"
+                    else item["data"].get("summary", "")
+                ),
+            )
+            selected_items.extend(extra_items)
 
         # 6. 格式化输出 (基于主题的分组展示)
         resp = "🔍 回想起了相关记忆：\n\n"
@@ -3020,7 +3193,7 @@ class LocalReminiscencePlugin(Star):
                 resp += "\n" + "—" * 20 + "\n\n"
 
         # 按配置强度统一强化本次展示的事件（强度为 0 时表示关闭强化）
-        re_intensity = self.config.get("reinforcement_intensity", 1.0)
+        re_intensity = self.config.get("reinforcement_intensity", 0.0)
         if re_intensity > 0 and displayed_event_ids:
             self.db.reinforce_memory(displayed_event_ids)
             logger.info(f"[APLR] 强化了 {len(displayed_event_ids)} 条记忆的权重")
@@ -3035,7 +3208,8 @@ class LocalReminiscencePlugin(Star):
     ) -> float:
         """计算主题记忆的综合得分"""
         if not theme_events:
-            return (vector_relevance / 100.0) ** 4 * 5.0  # 兜底
+            # 空主题没有可展示的内容，不能靠兜底分和真实事件竞争。
+            return 0.0
 
         # 1. 计算平均重要性和情感强度
         avg_importance = sum(e.get("importance", 5) for e in theme_events) / len(
@@ -3094,26 +3268,40 @@ class LocalReminiscencePlugin(Star):
         intensity = ev.get("emotional_intensity", 1)
         relevance_score = (vector_relevance / 100.0) ** 4
 
-        # 关键词加成
+        # 关键词加成。query_terms 可以是词集合，也可以是「词 -> 权重」字典，
+        # 后者与 _rank_events 的局部 IDF 权重保持一致。
         keyword_score = 0.0
         narrative = ev.get("narrative", "")
-        for term in query_terms:
-            if term in narrative:
-                keyword_score += 1.0
+        if isinstance(query_terms, dict):
+            for term, weight in query_terms.items():
+                if term in narrative:
+                    keyword_score += weight
+        else:
+            for term in query_terms:
+                if term in narrative:
+                    keyword_score += 1.0
         keyword_bonus = 1.0 + (keyword_score * 0.5)
 
         # 强化计数加成
-        re_intensity = self.config.get("reinforcement_intensity", 1.0)
+        re_intensity = self.config.get("reinforcement_intensity", 0.0)
         reinforcement_boost = ev.get("reinforcement_count", 0) * 0.1 * re_intensity
 
-        # 综合公式 (参考 _rank_events)
+        # 综合公式与 _rank_events 对齐：四个权重都生效，强化项为乘法。
+        # 与自动回想的唯一差别是不计算连贯性（那需要整个候选集，工具路径在
+        # 这里逐条打分时拿不到）。
+        w_time = self.config.get("weight_time", 1.0)
         w_importance = self.config.get("weight_importance", 1.0)
         w_intensity = self.config.get("weight_emotional_intensity", 1.0)
+        w_rare = self.config.get("weight_rare_word", 1.0)
 
-        score = (importance**w_importance) * (
-            intensity**w_intensity
-        ) * relevance_score * date_weight * keyword_bonus + reinforcement_boost
-        return score
+        score = (
+            (importance**w_importance)
+            * (intensity**w_intensity)
+            * (date_weight**w_time)
+            * relevance_score
+            * (keyword_bonus**w_rare)
+        )
+        return score * (1 + reinforcement_boost)
 
     def _generate_narrative_bridge(self, clusters: List[List[dict]]) -> str:
         """为聚类后的记忆片段生成叙述性桥梁"""
@@ -3142,27 +3330,165 @@ class LocalReminiscencePlugin(Star):
             narrative += "---\n"
         return narrative
 
+    def _compute_word_weights(self, events: List[dict], query: str) -> dict:
+        """计算候选集内的局部 IDF 关键词权重。
+
+        工具路径和自动回想共用这一份权重，避免同一配置在两条路径上含义不同。
+        """
+        if not query or not events:
+            return {}
+        query_terms = {word for word in jieba.lcut(query) if len(word) > 1}
+        if not query_terms:
+            return {}
+        doc_counts = {}
+        for ev in events:
+            narrative = ev.get("narrative", "")
+            for term in query_terms:
+                if term in narrative:
+                    doc_counts[term] = doc_counts.get(term, 0) + 1
+        num_docs = len(events)
+        return {
+            term: math.log(num_docs / (doc_counts.get(term, 0) + 1.0)) + 1.0
+            for term in query_terms
+        }
+
+    MMR_LAMBDA = 0.5
+    MMR_POOL_SIZE = 6
+
+    @staticmethod
+    def _mmr_tokens(text: str) -> set:
+        """轻量分词，仅在候选缺少向量时作为 MMR 相似度兜底。"""
+        return {
+            tok.lower()
+            for tok in jieba.lcut(text or "")
+            if tok.strip()
+            and re.search(r"[0-9A-Za-z\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", tok)
+        }
+
+    def _select_mmr_then_random(
+        self,
+        selected: List[dict],
+        remaining: List[dict],
+        m2: int,
+        kind_of,
+        id_of,
+        text_of,
+    ) -> List[dict]:
+        """在剩余候选中用 MMR 选出一个多样性候选池，再随机抽取 m2 条。
+
+        保留随机呼吸感，但随机范围只覆盖与已选记忆互补的候选池。
+        """
+        if not remaining or m2 <= 0:
+            return []
+        pool_size = min(len(remaining), max(m2, self.MMR_POOL_SIZE))
+        if pool_size >= len(remaining):
+            pool = remaining
+        else:
+            pool = self._mmr_shortlist(
+                selected,
+                remaining,
+                pool_size,
+                kind_of,
+                id_of,
+                text_of,
+            )
+        return random.sample(pool, min(len(pool), m2))
+
+    def _mmr_shortlist(
+        self,
+        selected: List[dict],
+        remaining: List[dict],
+        limit: int,
+        kind_of,
+        id_of,
+        text_of,
+    ) -> List[dict]:
+        """按 MMR 从已排序候选中选 limit 条，兼顾相关度与相对已选集合的差异。"""
+        all_items = list(selected) + list(remaining)
+        vectors = {}
+        if self.vector_db is not None and hasattr(
+            self.vector_db, "get_representation_vectors"
+        ):
+            try:
+                keys = [(kind_of(item), id_of(item)) for item in all_items]
+                vectors = self.vector_db.get_representation_vectors(keys) or {}
+            except Exception:
+                vectors = {}
+
+        token_cache = {}
+
+        def tokens(item):
+            key = id(item)
+            if key not in token_cache:
+                token_cache[key] = self._mmr_tokens(text_of(item))
+            return token_cache[key]
+
+        def pair_sim(vec_a, item_a, vec_b, item_b):
+            if vec_a is not None and vec_b is not None:
+                sim = float(np.dot(vec_a, vec_b))
+                return max(0.0, min(1.0, sim))
+            ta = tokens(item_a)
+            tb = tokens(item_b)
+            union = ta | tb
+            return len(ta & tb) / len(union) if union else 0.0
+
+        selected_vecs = [
+            vectors.get((kind_of(item), id_of(item))) for item in selected
+        ]
+        remaining_vecs = [
+            vectors.get((kind_of(item), id_of(item))) for item in remaining
+        ]
+        n = len(remaining)
+        # 剩余候选已按相关度排序，用名次线性归一化到 [0, 1]，避免两条路径
+        # 分数尺度不同，同时保留尾部候选靠多样性进入候选池的空间。
+        denominator = max(1, n - 1)
+        relevance = [1.0 - idx / float(denominator) for idx in range(n)]
+
+        available = list(range(n))
+        chosen = []
+        while available and len(chosen) < limit:
+            best_idx = None
+            best_val = float("-inf")
+            for idx in available:
+                max_sim = 0.0
+                for sel_idx, sel_item in enumerate(selected):
+                    sim = pair_sim(
+                        remaining_vecs[idx],
+                        remaining[idx],
+                        selected_vecs[sel_idx],
+                        sel_item,
+                    )
+                    if sim > max_sim:
+                        max_sim = sim
+                for chosen_idx in chosen:
+                    sim = pair_sim(
+                        remaining_vecs[idx],
+                        remaining[idx],
+                        remaining_vecs[chosen_idx],
+                        remaining[chosen_idx],
+                    )
+                    if sim > max_sim:
+                        max_sim = sim
+                value = (
+                    self.MMR_LAMBDA * relevance[idx]
+                    - (1.0 - self.MMR_LAMBDA) * max_sim
+                )
+                if value > best_val + 1e-12:
+                    best_val = value
+                    best_idx = idx
+            if best_idx is None:
+                break
+            chosen.append(best_idx)
+            available.remove(best_idx)
+
+        return [remaining[idx] for idx in chosen]
+
     def _rank_events(self, events: List[dict], query: str = "") -> List[dict]:
         """按照距今日期差、事件重要性、情感强度、关键词匹配度、连贯性以及强化计数进行综合排序"""
         now = datetime.now().date()
 
         # 预处理：计算局部关键词权重 (Simple Local IDF)
-        word_weights = {}
-        if query:
-            query_terms = set([word for word in jieba.lcut(query) if len(word) > 1])
-
-            if query_terms:
-                doc_counts = {}
-                for ev in events:
-                    narrative = ev.get("narrative", "")
-                    for term in query_terms:
-                        if term in narrative:
-                            doc_counts[term] = doc_counts.get(term, 0) + 1
-
-                num_docs = len(events)
-                for term in query_terms:
-                    count = doc_counts.get(term, 0)
-                    word_weights[term] = math.log(num_docs / (count + 1.0)) + 1.0
+        word_weights = self._compute_word_weights(events, query)
 
         w_time = self.config.get("weight_time", 1.0)
         w_importance = self.config.get("weight_importance", 1.0)
@@ -3193,7 +3519,7 @@ class LocalReminiscencePlugin(Star):
             coherence_score = self._calculate_coherence(ev, events)
 
             # 强化计数加成
-            re_intensity = self.config.get("reinforcement_intensity", 1.0)
+            re_intensity = self.config.get("reinforcement_intensity", 0.0)
             reinforcement_boost = ev.get("reinforcement_count", 0) * 0.1 * re_intensity
 
             # 综合评分
@@ -3699,7 +4025,12 @@ class LocalReminiscencePlugin(Star):
                 conversation_chunks.append(context_str)
 
         # 在发送给总结器之前，尝试注入 thoughts 插件的中期记忆
-        if conversation_chunks:
+        # 仅当天（当前逻辑日或刚结束的逻辑日）注入；总结历史日期时跳过，避免当下思考污染历史总结
+        is_current_day = date_str in (
+            self._get_logical_date(datetime.now()),
+            self._get_completed_logical_date(),
+        )
+        if conversation_chunks and is_current_day:
             thoughts_data_path = (
                 self.data_root
                 / "plugin_data"
@@ -3721,6 +4052,10 @@ class LocalReminiscencePlugin(Star):
                             )
                 except Exception as e:
                     logger.error(f"[APLR] 读取 thoughts 中期记忆失败: {e}")
+        elif conversation_chunks:
+            logger.info(
+                f"[APLR] {date_str} 为历史日期，跳过 thoughts 插件中期记忆注入。"
+            )
 
         if not found_any:
             logger.info(
@@ -3974,29 +4309,9 @@ class LocalReminiscencePlugin(Star):
                     self.vector_db.delete_themes(themes_to_del)
                     logger.info(f"[APLR] 已自动清除 {len(themes_to_del)} 个空主题向量")
                 if themes_to_up:
-                    event_collection = self.vector_db.client.get_collection("events")
-                    theme_collection = self.vector_db.theme_collection
-                    for theme_id in themes_to_up:
-                        theme_events = self.db.get_events_by_theme(theme_id)
-                        if theme_events:
-                            t_event_ids = [te["event_id"] for te in theme_events]
-                            try:
-                                res = event_collection.get(
-                                    ids=t_event_ids, include=["embeddings"]
-                                )
-                                embeddings = res.get("embeddings")
-                                if embeddings is not None and len(embeddings) > 0:
-                                    embs = np.array(embeddings, dtype=np.float32)
-                                    centroid = np.mean(embs, axis=0)
-                                    theme_collection.upsert(
-                                        ids=[theme_id], embeddings=[centroid.tolist()]
-                                    )
-                            except Exception as theme_vec_err:
-                                logger.error(
-                                    f"[APLR] 重新计算受影响主题 {theme_id} 的重心向量失败: {theme_vec_err}"
-                                )
+                    updated_themes = self._recompute_theme_centroids(themes_to_up)
                     logger.info(
-                        f"[APLR] 已同步更新受影响的 {len(themes_to_up)} 个主题的重心向量"
+                        f"[APLR] 已重新计算 {updated_themes}/{len(themes_to_up)} 个受影响主题的重心向量"
                     )
             except Exception as clear_err:
                 logger.error(
