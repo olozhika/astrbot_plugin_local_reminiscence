@@ -710,7 +710,12 @@ class LocalReminiscencePlugin(Star):
             return target_list
 
     def _append_to_realtime_log(
-        self, unified_id: str, role: str, content: str, event: any = None
+        self,
+        unified_id: str,
+        role: str,
+        content: str,
+        event: any = None,
+        conversation_id: str | None = None,
     ):
         """将消息追加到实时日志文件 (JSON)"""
         try:
@@ -773,9 +778,11 @@ class LocalReminiscencePlugin(Star):
             if not isinstance(data.get("conversations"), list):
                 data["conversations"] = []
 
-            data["conversations"].append(
-                {"timestamp": timestamp, "role": role, "content": content}
-            )
+            resolved_cid = conversation_id or self._extract_conversation_id_sync(event)
+            entry = {"timestamp": timestamp, "role": role, "content": content}
+            if resolved_cid:
+                entry["conversation_id"] = str(resolved_cid)
+            data["conversations"].append(entry)
 
             # 使用原子层级写入：写入 temp file 成功后直接原子替换
             temp_file = dialog_file.with_suffix(".json.tmp")
@@ -794,6 +801,71 @@ class LocalReminiscencePlugin(Star):
             logger.error(
                 f"[APLR] _append_to_realtime_log 遭遇不可期异常 (不影响聊天进程): {e}"
             )
+
+    @staticmethod
+    def _extract_conversation_id_sync(event: any = None, req: any = None) -> str | None:
+        """同步尝试从 req 或 event 中提取当前子会话 conversation_id (cid)"""
+        if req is not None:
+            conv = getattr(req, "conversation", None)
+            cid = getattr(conv, "cid", None) if conv is not None else None
+            if cid:
+                return str(cid)
+        if event is None:
+            return None
+        actual_event = getattr(event, "event", event)
+        if hasattr(actual_event, "get_extra"):
+            try:
+                cid = actual_event.get_extra("conversation_id")
+                if cid:
+                    return str(cid)
+            except Exception:
+                pass
+        cid = getattr(actual_event, "conversation_id", None)
+        if cid:
+            return str(cid)
+        return None
+
+    async def _get_conversation_id(
+        self, event: any, unified_id: str | None, req: any = None
+    ) -> str | None:
+        """获取当前消息所属的子会话 conversation_id，兼容多会话渠道"""
+        cid = self._extract_conversation_id_sync(event, req=req)
+        if cid:
+            return cid
+        if unified_id and getattr(self, "context", None) is not None:
+            conv_mgr = getattr(self.context, "conversation_manager", None)
+            if conv_mgr is not None and hasattr(conv_mgr, "get_curr_conversation_id"):
+                try:
+                    cid = await conv_mgr.get_curr_conversation_id(unified_id)
+                    if cid:
+                        return str(cid)
+                except Exception:
+                    pass
+        return None
+
+    @staticmethod
+    def _group_conversations_by_session(
+        conversations: list[dict],
+    ) -> list[tuple[str | None, list[dict]]]:
+        """按 conversation_id 对同一渠道内的消息分组，避免多会话内容交错混在一起"""
+        distinct_cids = {
+            m.get("conversation_id")
+            for m in conversations
+            if isinstance(m, dict) and m.get("conversation_id")
+        }
+        if len(distinct_cids) <= 1:
+            only_cid = next(iter(distinct_cids), None)
+            return [(only_cid, conversations)]
+
+        grouped: dict[str | None, list[dict]] = {}
+        order: list[str | None] = []
+        for msg in conversations:
+            cid = msg.get("conversation_id") if isinstance(msg, dict) else None
+            if cid not in grouped:
+                grouped[cid] = []
+                order.append(cid)
+            grouped[cid].append(msg)
+        return [(cid, grouped[cid]) for cid in order]
 
     def _get_unified_id(self, event: any) -> str:
         """从各种可能的事件对象中安全获取 unified_id"""
@@ -904,8 +976,16 @@ class LocalReminiscencePlugin(Star):
                         else getattr(actual_event, "message_str", "")
                     )
                     if text:
+                        _req_hint = kwargs.get("req") or (args[0] if args else None)
+                        conv_id = await self._get_conversation_id(
+                            event, unified_id, req=_req_hint
+                        )
                         self._append_to_realtime_log(
-                            unified_id, nickname, text, event=event
+                            unified_id,
+                            nickname,
+                            text,
+                            event=event,
+                            conversation_id=conv_id,
                         )
         except Exception as e:
             logger.error(f"[APLR] 实时记录用户消息异常 (不影响聊天): {e}")
@@ -1674,6 +1754,7 @@ class LocalReminiscencePlugin(Star):
                     "reasoning", ""
                 )
 
+            conv_id = await self._get_conversation_id(event, unified_id)
             if is_cron:
                 # 3. 对于cron job中的AI说话和reasoning_content其实都是思考，在这种情况下可以把reasoning_content记作深层思考，其他内容记做浅层思考
                 if think_content:
@@ -1682,6 +1763,7 @@ class LocalReminiscencePlugin(Star):
                         ai_name,
                         f"(深层思考: {think_content.strip()})",
                         event=event,
+                        conversation_id=conv_id,
                     )
 
                 text = getattr(resp, "completion_text", "")
@@ -1689,7 +1771,11 @@ class LocalReminiscencePlugin(Star):
                     text = text.strip()
                     if text and not text.startswith("I finished this job"):
                         self._append_to_realtime_log(
-                            unified_id, ai_name, f"(浅层思考: {text})", event=event
+                            unified_id,
+                            ai_name,
+                            f"(浅层思考: {text})",
+                            event=event,
+                            conversation_id=conv_id,
                         )
             else:
                 if think_content:
@@ -1698,6 +1784,7 @@ class LocalReminiscencePlugin(Star):
                         ai_name,
                         f"(思考: {think_content.strip()})",
                         event=event,
+                        conversation_id=conv_id,
                     )
 
                 # 记录主干回复
@@ -1707,7 +1794,11 @@ class LocalReminiscencePlugin(Star):
                     # 过滤掉 APLR 内部可能产生的空回复或标记
                     if text and not text.startswith("I finished this job"):
                         self._append_to_realtime_log(
-                            unified_id, ai_name, text, event=event
+                            unified_id,
+                            ai_name,
+                            text,
+                            event=event,
+                            conversation_id=conv_id,
                         )
         except Exception as e:
             logger.error(f"[APLR] 实时记录 AI 回复异常 (不影响聊天): {e}")
@@ -3948,50 +4039,62 @@ class LocalReminiscencePlugin(Star):
                     else:
                         info_str = f"私聊：{target_user_id}"
 
-                    header = (
-                        f"\n=== 对话场景: [{info_str}] (会话ID: {target_user_id}) ===\n"
-                    )
-                    header_size = len(header.encode("utf-8")) / 1024.0
-                    current_chunk.append(header)
-                    current_size += header_size
+                    session_groups = self._group_conversations_by_session(conversations)
+                    multi_session = len(session_groups) > 1
+                    for sub_cid, session_msgs in session_groups:
+                        session_tag = (
+                            f" | 子会话: {sub_cid}"
+                            if multi_session and sub_cid
+                            else ""
+                        )
+                        header = (
+                            f"\n=== 对话场景: [{info_str}] (会话ID: {target_user_id}{session_tag}) ===\n"
+                        )
+                        header_size = len(header.encode("utf-8")) / 1024.0
+                        current_chunk.append(header)
+                        current_size += header_size
+                        if multi_session:
+                            last_time = None
 
-                    for i, msg in enumerate(conversations):
-                        timestamp = msg.get("timestamp", "")
-                        msg_text = file_text_list[i]
-                        msg_size = len(msg_text.encode("utf-8")) / 1024.0
-
-                        time_gap_exceeded = False
-                        if last_time and timestamp:
-                            try:
-                                curr_t = datetime.strptime(
-                                    timestamp, "%Y-%m-%d %H:%M:%S"
-                                )
-                                prev_t = datetime.strptime(
-                                    last_time, "%Y-%m-%d %H:%M:%S"
-                                )
-                                if (curr_t - prev_t).total_seconds() > gap_hours * 3600:
-                                    time_gap_exceeded = True
-                            except:
-                                pass
-
-                        # 核心逻辑：如果是小文件，则绝对不在此循环内切分（即挤一挤，不分段）
-                        if (
-                            not is_small_file
-                            and len(current_chunk) > 2
-                            and (current_size + msg_size > max_kb)
-                            and time_gap_exceeded
-                        ):
-                            conversation_chunks.append("".join(current_chunk))
-                            current_chunk = [
-                                f"\n=== 对话场景: [{info_str}] (会话ID: {target_user_id}) (续) ===\n"
-                            ]
-                            current_size = (
-                                len(current_chunk[0].encode("utf-8")) / 1024.0
+                        for msg in session_msgs:
+                            timestamp = msg.get("timestamp", "")
+                            msg_text = (
+                                f"[{timestamp}] {msg.get('role', 'unknown')}: {msg.get('content', '')}\n"
                             )
+                            msg_size = len(msg_text.encode("utf-8")) / 1024.0
 
-                        current_chunk.append(msg_text)
-                        current_size += msg_size
-                        last_time = timestamp
+                            time_gap_exceeded = False
+                            if last_time and timestamp:
+                                try:
+                                    curr_t = datetime.strptime(
+                                        timestamp, "%Y-%m-%d %H:%M:%S"
+                                    )
+                                    prev_t = datetime.strptime(
+                                        last_time, "%Y-%m-%d %H:%M:%S"
+                                    )
+                                    if (curr_t - prev_t).total_seconds() > gap_hours * 3600:
+                                        time_gap_exceeded = True
+                                except:
+                                    pass
+
+                            # 核心逻辑：如果是小文件，则绝对不在此循环内切分（即挤一挤，不分段）
+                            if (
+                                not is_small_file
+                                and len(current_chunk) > 2
+                                and (current_size + msg_size > max_kb)
+                                and time_gap_exceeded
+                            ):
+                                conversation_chunks.append("".join(current_chunk))
+                                current_chunk = [
+                                    f"\n=== 对话场景: [{info_str}] (会话ID: {target_user_id}{session_tag}) (续) ===\n"
+                                ]
+                                current_size = (
+                                    len(current_chunk[0].encode("utf-8")) / 1024.0
+                                )
+
+                            current_chunk.append(msg_text)
+                            current_size += msg_size
+                            last_time = timestamp
             except Exception as e:
                 logger.info(
                     f"[APLR] 读取记录 ({target_user_id}) 的时候出了点小状况：{e}"
