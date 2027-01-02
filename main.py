@@ -1,8 +1,15 @@
 import os
 import asyncio
+import contextvars
+import functools
+import hashlib
+import inspect
 import json
 import math
 import re
+import sqlite3
+import threading
+import time
 import jieba
 import jieba.analyse
 from datetime import datetime
@@ -29,12 +36,41 @@ except Exception:
 from .database import MemoryDB
 from .summarizer import DailySummarizer, extract_json
 from .memory_consolidation import ThematicConsolidator
-from .chat_history_extract import clean_dialogue_with_different_limits
+from .chat_history_extract import (
+    clean_dialogue_with_different_limits,
+    find_historical_group_name,
+)
+from .history_parser import (
+    anchor_matches,
+    compute_logical_date,
+    decode_json_unicode,
+    entry_fingerprint,
+    extract_group_name,
+    find_insert_index,
+    group_conversations_by_session,
+    is_compression_summary_entry,
+    is_in_exclusion_window,
+    is_synthetic_compression_summary_entry,
+    logical_date_from_datetime,
+    merge_message_lists,
+    normalize_message_timestamps,
+    normalize_timestamp,
+    now_in_timezone,
+    parse_timestamp,
+)
+from .history_watcher import HistoryWatcher, PreparedUpdate
+from .chunking import chunk_session_messages
 import random
 import shutil
 import subprocess
 import sys
 import numpy as np
+
+# Marks core conversation-history writes initiated by APLR itself so the
+# in-process history tap does not feed them back into the realtime watcher.
+_APLR_SELF_HISTORY_WRITE = contextvars.ContextVar(
+    "aplr_self_history_write", default=False
+)
 
 # 自指代词：句子里出现这些词时，说明用户在问与说话人本人有关的经历，
 # 此时才把说话人作为检索信号附加到查询上。
@@ -46,7 +82,7 @@ _CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
 @register(
-    "local_reminiscence", "olozhika", "基于定时总结和向量化的本地记忆插件", "1.4.3"
+    "local_reminiscence", "olozhika", "基于定时总结和向量化的本地记忆插件", "1.4.4"
 )
 class LocalReminiscencePlugin(Star):
     _bg_tasks = []
@@ -62,6 +98,17 @@ class LocalReminiscencePlugin(Star):
         super().__init__(context)
         self.context = context
         self.config = config if config else {}
+        self._history_watcher = None
+        self._history_watcher_task = None
+        self._history_poller_task = None
+        self._history_tap_records = []
+        self._history_poll_hashes = {}
+        self._history_poll_stat = None
+        self._dialog_file_locks = {}
+        self._realtime_watcher_ready = False
+        self._history_watcher_initializing = False
+        self._startup_hook_fingerprints = {}
+        self._data_dir = None
 
         # 兼容旧版默认配置：v1.4.3 把 auto_recall_threshold 的语义从“逐条过滤”
         # 改为“查询级组合阈值”，默认值从 45.0 提到 66.0。旧配置文件中保留的
@@ -167,6 +214,7 @@ class LocalReminiscencePlugin(Star):
         vector_db_path_rel = self.config.get("vector_db_path", "APLR_VectorDB")
 
         data_dir = StarTools.get_data_dir("astrbot_plugin_local_reminiscence")
+        self._data_dir = data_dir
 
         # AstrBot 核心数据库 (data_v4.db) 定位：
         # 插件数据目录位于 <AstrBot>/data/plugin_data/<插件名>，向上两级即 AstrBot 的 data 根目录。
@@ -351,29 +399,43 @@ class LocalReminiscencePlugin(Star):
             logger.error(f"[APLR] 解析 cron 发生异常 '{cron_str}': {e}")
         return 4, 0  # 默认凌晨 4:00
 
+    def _get_bot_timezone(self) -> str | None:
+        """读取 AstrBot 全局时区配置（如 Asia/Shanghai）。"""
+        try:
+            if self.context is not None and hasattr(self.context, "get_config"):
+                bot_config = self.context.get_config()
+                if bot_config is not None and hasattr(bot_config, "get"):
+                    tz_value = bot_config.get("timezone")
+                    if tz_value:
+                        tz_name = str(tz_value).strip()
+                        if tz_name:
+                            return tz_name
+        except Exception:
+            pass
+        return None
+
+    def _now_local(self) -> datetime:
+        """获取 AstrBot 配置时区下的当前时间。"""
+        return now_in_timezone(self._get_bot_timezone())
+
     def _get_logical_date(self, dt: datetime) -> str:
-        """获取给定时间的逻辑日期"""
+        """获取给定时间的逻辑日期（按 AstrBot 配置时区解释）。"""
         boundary_conf = self.config.get("day_boundary_config", {})
         boundary_cron = boundary_conf.get("boundary_cron", "0 4 * * *")
         h, m = self._parse_cron_time(boundary_cron)
-
-        # 构造同 calendar 天的 boundary limit
-        boundary_dt = dt.replace(hour=h, minute=m, second=0, microsecond=0)
-        from datetime import timedelta
-
-        if dt < boundary_dt:
-            t_start = boundary_dt - timedelta(days=1)
-        else:
-            t_start = boundary_dt
-        t_mid = t_start + timedelta(hours=12)
-        return t_mid.strftime("%Y-%m-%d")
+        return logical_date_from_datetime(
+            dt,
+            h,
+            m,
+            timezone_name=self._get_bot_timezone(),
+        )
 
     def _get_completed_logical_date(self) -> str:
         """获取刚刚结束的逻辑日期。如果是自动总结，应该针对此日期进行。"""
         # 稍微拨回 5 分钟
         from datetime import timedelta
 
-        past_time = datetime.now() - timedelta(minutes=5)
+        past_time = self._now_local() - timedelta(minutes=5)
         return self._get_logical_date(past_time)
 
     def _is_in_exclusion_window(self, dt: datetime) -> bool:
@@ -381,14 +443,12 @@ class LocalReminiscencePlugin(Star):
         boundary_conf = self.config.get("day_boundary_config", {})
         boundary_cron = boundary_conf.get("boundary_cron", "0 4 * * *")
         h, m = self._parse_cron_time(boundary_cron)
-
-        # 计算 boundary 对应的分钟数
-        boundary_mins = h * 60 + m
-        # 计算当前时间对应的分钟数
-        dt_mins = dt.hour * 60 + dt.minute
-
-        diff = (dt_mins - boundary_mins) % 1440
-        return 0 <= diff < 10
+        return is_in_exclusion_window(
+            dt,
+            h,
+            m,
+            timezone_name=self._get_bot_timezone(),
+        )
 
     async def _auto_summary_check_loop(self):
         """自动后台任务（每日总结和会话结束重置）触发检测循环（每分钟检查一次）"""
@@ -405,7 +465,7 @@ class LocalReminiscencePlugin(Star):
 
                 boundary_cron = boundary_conf.get("boundary_cron", "0 4 * * *")
                 h, m = self._parse_cron_time(boundary_cron)
-                now = datetime.now()
+                now = self._now_local()
 
                 # 1. 自动每日总结 (+1 分钟)
                 if auto_summary:
@@ -593,22 +653,26 @@ class LocalReminiscencePlugin(Star):
             raise FileNotFoundError(f"❌ 数据库不存在: {p}")
 
         # Strategy 1: read-only URI (reads WAL if accessible)
+        conn = None
         try:
             conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=35)
             conn.execute("SELECT 1").fetchone()
             return conn, None
         except Exception as e1:
+            self._close_core_db_conn(conn, None)
             logger.warning(
                 f"[APLR] read-only DB open failed ({e1}), trying immutable mode..."
             )
 
         # Strategy 2: immutable URI (bypasses WAL, reads main file only)
+        conn = None
         try:
             conn = sqlite3.connect(f"file:{p}?immutable=1", uri=True)
             conn.execute("SELECT 1").fetchone()
             logger.info("[APLR] Opened core DB in immutable mode (bypassing WAL).")
             return conn, None
         except Exception as e2:
+            self._close_core_db_conn(conn, None)
             logger.warning(
                 f"[APLR] immutable DB open failed ({e2}), trying copy strategy..."
             )
@@ -616,23 +680,30 @@ class LocalReminiscencePlugin(Star):
         # Strategy 3: copy the database file and read the copy
         import shutil
 
-        tmp_dir = Path(tempfile.gettempdir())
-        tmp_db = tmp_dir / f"aplr_core_copy_{int(_time.time())}.db"
-        shutil.copy2(p, tmp_db)
-        wal_src = Path(str(p) + "-wal")
-        if wal_src.exists():
-            shutil.copy2(wal_src, Path(str(tmp_db) + "-wal"))
-        shm_src = Path(str(p) + "-shm")
-        if shm_src.exists():
-            shutil.copy2(shm_src, Path(str(tmp_db) + "-shm"))
-
-        conn = sqlite3.connect(str(tmp_db), timeout=35)
+        conn = None
+        tmp_db = None
         try:
+            tmp_dir = Path(tempfile.gettempdir())
+            fd, tmp_name = tempfile.mkstemp(
+                prefix="aplr_core_copy_", suffix=".db", dir=str(tmp_dir)
+            )
+            os.close(fd)
+            tmp_db = Path(tmp_name)
+            shutil.copy2(p, tmp_db)
+            wal_src = Path(str(p) + "-wal")
+            if wal_src.exists():
+                shutil.copy2(wal_src, Path(str(tmp_db) + "-wal"))
+            shm_src = Path(str(p) + "-shm")
+            if shm_src.exists():
+                shutil.copy2(shm_src, Path(str(tmp_db) + "-shm"))
+
+            conn = sqlite3.connect(str(tmp_db), timeout=35)
             conn.execute("SELECT 1").fetchone()
         except Exception as e3:
-            conn.close()
-            self._close_core_db_conn(None, tmp_db)
-            raise RuntimeError(f"❌ 无法读取核心数据库 (tried ro/immutable/copy): {e3}")
+            self._close_core_db_conn(conn, tmp_db)
+            raise RuntimeError(
+                f"❌ 无法读取核心数据库 (tried ro/immutable/copy): {e3}"
+            )
         logger.info(f"[APLR] Opened core DB from temp copy: {tmp_db}")
         return conn, tmp_db
 
@@ -678,6 +749,23 @@ class LocalReminiscencePlugin(Star):
                         safe_id = filename[prefix_len:-suffix_len]
                         if safe_id and safe_id not in effective_user_ids:
                             effective_user_ids.append(safe_id)
+                    for filepath in self.dialog_folder.glob(
+                        f"{date_str}_proactive_*.json"
+                    ):
+                        try:
+                            with open(filepath, "r", encoding="utf-8") as f:
+                                data = json.load(f)
+                            session_id = (data.get("metadata") or {}).get("session_id")
+                            if session_id:
+                                safe_session_id = session_id.replace(":", "_")
+                                if safe_session_id in effective_user_ids:
+                                    effective_user_ids.remove(safe_session_id)
+                                if session_id not in effective_user_ids:
+                                    effective_user_ids.append(session_id)
+                        except Exception as e:
+                            logger.error(
+                                f"[APLR] 读取主动消息日志发现会话ID失败 ({filepath}): {e}"
+                            )
                 except Exception as e:
                     logger.error(f"[APLR] 扫描本地 JSON 发现用户ID失败: {e}")
 
@@ -709,7 +797,225 @@ class LocalReminiscencePlugin(Star):
         else:
             return target_list
 
-    def _append_to_realtime_log(
+    def _get_dialog_file_lock(self, path: Path) -> asyncio.Lock:
+        key = str(path)
+        lock = self._dialog_file_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._dialog_file_locks[key] = lock
+        return lock
+
+    @staticmethod
+    def _load_dialog_json_sync(path: Path) -> dict:
+        data = {"metadata": {}, "conversations": []}
+        if path.exists():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+                else:
+                    raise ValueError("dialog json root is not an object")
+            except Exception as e:
+                logger.error(
+                    f"[APLR] 读取实时 JSON 失败，可能存在破损 (已备份容错): {e}"
+                )
+                try:
+                    path.rename(path.with_suffix(".json.corrupted"))
+                except Exception:
+                    pass
+                data = {"metadata": {}, "conversations": []}
+        if not isinstance(data.get("metadata"), dict):
+            data["metadata"] = {}
+        if not isinstance(data.get("conversations"), list):
+            data["conversations"] = []
+        return data
+
+    @staticmethod
+    def _read_dialog_for_summary_sync(path: Path) -> tuple[dict, bool]:
+        default = {"metadata": {}, "conversations": []}
+        if not path.exists():
+            return default, False
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("dialog json root is not an object")
+        if not isinstance(loaded.get("metadata"), dict):
+            loaded["metadata"] = {}
+        if not isinstance(loaded.get("conversations"), list):
+            loaded["conversations"] = []
+        return loaded, True
+
+    @staticmethod
+    def _write_dialog_json_sync(path: Path, data: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = path.with_suffix(".json.tmp")
+        try:
+            with open(temp_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            temp_file.replace(path)
+        except Exception as e:
+            logger.error(f"[APLR] 写入实时 JSON 失败: {e}")
+            try:
+                if temp_file.exists():
+                    temp_file.unlink()
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    def _anchor_matches(entry: dict, anchor: dict, cid: str | None) -> bool:
+        return anchor_matches(entry, anchor, cid)
+
+    def _find_insert_index(
+        self,
+        conversations: list[dict],
+        cid: str | None,
+        prev_anchor: dict | None,
+        next_anchor: dict | None,
+    ) -> int:
+        return find_insert_index(conversations, cid, prev_anchor, next_anchor)
+
+    def _apply_dialog_delta_sync(
+        self,
+        dialog_file: Path,
+        date_str: str,
+        unified_id: str,
+        conversation_id: str | None,
+        entries: list[dict],
+        meta: dict | None,
+        prev_anchor: dict | None,
+        next_anchor: dict | None,
+        timezone: str | None = None,
+    ) -> None:
+        data = self._load_dialog_json_sync(dialog_file)
+        conversations = normalize_message_timestamps(data["conversations"], timezone)
+        data["conversations"] = conversations
+        meta = meta if isinstance(meta, dict) else {}
+
+        existing_proactive_keys = {
+            (
+                str(msg.get("timestamp", "")),
+                str(msg.get("role", "")),
+                str(msg.get("content", "")),
+                str(msg.get("conversation_id", "")),
+            )
+            for msg in conversations
+            if isinstance(msg, dict) and msg.get("source") == "proactive"
+        }
+        filtered_entries = []
+        for raw_entry in entries:
+            if not isinstance(raw_entry, dict):
+                continue
+            if is_compression_summary_entry(raw_entry):
+                continue
+            entry = dict(raw_entry)
+            role = str(entry.get("role", ""))
+            content = str(entry.get("content", ""))
+            if not role or not content:
+                continue
+            if conversation_id and not entry.get("conversation_id"):
+                entry["conversation_id"] = str(conversation_id)
+            if not entry.get("fingerprint"):
+                entry["fingerprint"] = entry_fingerprint(role, content)
+            if entry.get("source") == "proactive":
+                key = (
+                    str(entry.get("timestamp", "")),
+                    role,
+                    content,
+                    str(entry.get("conversation_id", "")),
+                )
+                if key in existing_proactive_keys:
+                    continue
+                existing_proactive_keys.add(key)
+            filtered_entries.append(entry)
+
+        if filtered_entries:
+            insert_at = self._find_insert_index(
+                conversations, conversation_id, prev_anchor, next_anchor
+            )
+            conversations[insert_at:insert_at] = filtered_entries
+
+        metadata = data["metadata"]
+        metadata["date"] = date_str
+        metadata["platform"] = metadata.get("platform") or "AstrBot"
+        if unified_id:
+            metadata["session_id"] = unified_id
+        fallback_chat_type = (
+            "group" if "GroupMessage" in (unified_id or "") else "private"
+        )
+        metadata["chat_type"] = (
+            meta.get("chat_type")
+            or metadata.get("chat_type")
+            or fallback_chat_type
+        )
+        if meta.get("group_name"):
+            metadata["group_name"] = meta["group_name"]
+        if meta.get("nickname"):
+            metadata["nickname"] = meta["nickname"]
+        metadata["total_messages"] = len(conversations)
+        metadata.setdefault(
+            "created_at",
+            now_in_timezone(timezone)
+            .replace(tzinfo=None)
+            .isoformat(timespec="seconds"),
+        )
+        self._write_dialog_json_sync(dialog_file, data)
+
+    async def _apply_dialog_delta(
+        self,
+        unified_id: str,
+        conversation_id: str | None,
+        entries: list[dict],
+        meta: dict | None = None,
+        prev_anchor: dict | None = None,
+        next_anchor: dict | None = None,
+    ) -> None:
+        if not entries:
+            return
+        boundary_conf = self.config.get("day_boundary_config", {})
+        h, m = self._parse_cron_time(boundary_conf.get("boundary_cron", "0 4 * * *"))
+        grouped: dict[str, list[dict]] = {}
+        now = self._now_local()
+        timezone = self._get_bot_timezone()
+        for raw_entry in entries:
+            if not isinstance(raw_entry, dict):
+                continue
+            entry = dict(raw_entry)
+            raw_ts = entry.get("timestamp") or now.strftime("%Y-%m-%d %H:%M:%S")
+            ts = normalize_timestamp(raw_ts, timezone) or raw_ts
+            entry["timestamp"] = ts
+            if conversation_id and not entry.get("conversation_id"):
+                entry["conversation_id"] = str(conversation_id)
+            if not entry.get("fingerprint"):
+                entry["fingerprint"] = entry_fingerprint(
+                    str(entry.get("role", "")), str(entry.get("content", ""))
+                )
+            date_key, excluded = compute_logical_date(
+                ts, h, m, True, timezone_name=timezone
+            )
+            if excluded:
+                continue
+            grouped.setdefault(date_key, []).append(entry)
+        for date_key, date_entries in grouped.items():
+            safe_id = unified_id.replace(":", "_") if unified_id else "unknown"
+            dialog_file = self.dialog_folder / f"{date_key}_dialog_{safe_id}.json"
+            lock = self._get_dialog_file_lock(dialog_file)
+            async with lock:
+                await asyncio.to_thread(
+                    self._apply_dialog_delta_sync,
+                    dialog_file,
+                    date_key,
+                    unified_id,
+                    conversation_id,
+                    date_entries,
+                    meta,
+                    prev_anchor,
+                    next_anchor,
+                    timezone,
+                )
+
+    async def _append_to_realtime_log(
         self,
         unified_id: str,
         role: str,
@@ -744,63 +1050,157 @@ class LocalReminiscencePlugin(Star):
                         }
                     )
 
-            if not self.config.get("realtime_recording", False):
+            if not self.config.get("realtime_recording", True):
                 return
 
-            now = datetime.now()
+            now = self._now_local()
             if self._is_in_exclusion_window(now):
                 return
 
-            date_str = self._get_logical_date(now)
             timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
-
-            safe_id = unified_id.replace(":", "_") if unified_id else "unknown"
-            folder = self.dialog_folder
-            folder.mkdir(parents=True, exist_ok=True)
-            dialog_file = folder / f"{date_str}_dialog_{safe_id}.json"
-
-            # 使用 JSON 覆盖模式，抗文件破损
-            data = {"conversations": []}
-            if dialog_file.exists():
-                try:
-                    with open(dialog_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception as e:
-                    logger.error(
-                        f"[APLR] 读取实时 JSON 失败，可能存在破损 (已备份容错): {e}"
-                    )
-                    try:
-                        dialog_file.rename(dialog_file.with_suffix(".json.corrupted"))
-                    except:
-                        pass
-                    data = {"conversations": []}
-
-            if not isinstance(data.get("conversations"), list):
-                data["conversations"] = []
-
             resolved_cid = conversation_id or self._extract_conversation_id_sync(event)
-            entry = {"timestamp": timestamp, "role": role, "content": content}
+            entry = {
+                "timestamp": timestamp,
+                "role": role,
+                "content": content,
+                "fingerprint": entry_fingerprint(str(role), str(content)),
+            }
             if resolved_cid:
                 entry["conversation_id"] = str(resolved_cid)
-            data["conversations"].append(entry)
-
-            # 使用原子层级写入：写入 temp file 成功后直接原子替换
-            temp_file = dialog_file.with_suffix(".json.tmp")
-            try:
-                with open(temp_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                temp_file.replace(dialog_file)
-            except Exception as e:
-                logger.error(f"[APLR] 写入实时 JSON 失败: {e}")
-                if temp_file.exists():
-                    try:
-                        temp_file.unlink()
-                    except:
-                        pass
+            self._record_startup_hook_entry(entry)
+            meta = {
+                "chat_type": "group"
+                if "GroupMessage" in (unified_id or "")
+                else "private"
+            }
+            if role not in ("assistant", self.ai_name):
+                meta["nickname"] = role
+            group_name = extract_group_name(content)
+            if group_name:
+                meta["group_name"] = group_name
+            await self._apply_dialog_delta(
+                unified_id,
+                resolved_cid,
+                [entry],
+                meta=meta,
+                prev_anchor=None,
+                next_anchor=None,
+            )
         except Exception as e:
             logger.error(
                 f"[APLR] _append_to_realtime_log 遭遇不可期异常 (不影响聊天进程): {e}"
             )
+
+    def _record_startup_hook_entry(self, entry: dict) -> None:
+        if not self._history_watcher_initializing:
+            return
+        try:
+            fingerprint = entry.get("fingerprint") or entry_fingerprint(
+                str(entry.get("role", "")), str(entry.get("content", ""))
+            )
+            self._startup_hook_fingerprints.setdefault(
+                str(fingerprint), []
+            ).append(time.monotonic())
+        except Exception:
+            pass
+
+    def _prepare_startup_suppression(
+        self, entries: list[dict]
+    ) -> tuple[list[dict], dict[str, int]]:
+        if not self._startup_hook_fingerprints:
+            return list(entries), {}
+        now = time.monotonic()
+        ttl = 120.0
+        for fp in list(self._startup_hook_fingerprints.keys()):
+            times = [
+                ts
+                for ts in self._startup_hook_fingerprints.get(fp, [])
+                if now - ts <= ttl
+            ]
+            if times:
+                self._startup_hook_fingerprints[fp] = times
+            else:
+                self._startup_hook_fingerprints.pop(fp, None)
+        if not self._startup_hook_fingerprints:
+            return list(entries), {}
+        consumed: dict[str, int] = {}
+        kept: list[dict] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            fingerprint = entry.get("fingerprint") or entry_fingerprint(
+                str(entry.get("role", "")), str(entry.get("content", ""))
+            )
+            fp = str(fingerprint)
+            times = self._startup_hook_fingerprints.get(fp) or []
+            used = consumed.get(fp, 0)
+            if used < len(times):
+                consumed[fp] = used + 1
+                continue
+            kept.append(entry)
+        return kept, consumed
+
+    def _consume_startup_suppression(self, consumed: dict[str, int]) -> None:
+        for fp, count in consumed.items():
+            times = self._startup_hook_fingerprints.get(fp)
+            if not times:
+                continue
+            if count >= len(times):
+                self._startup_hook_fingerprints.pop(fp, None)
+            else:
+                del times[:count]
+
+    @staticmethod
+    def _set_event_extra(event: any, key: str, value: any) -> None:
+        if event is None:
+            return
+        actual_event = getattr(event, "event", event)
+        try:
+            setter = getattr(actual_event, "set_extra", None)
+            if callable(setter):
+                setter(key, value)
+                return
+        except Exception:
+            pass
+        try:
+            extras = getattr(actual_event, "_extras", None)
+            if isinstance(extras, dict):
+                extras[key] = value
+        except Exception:
+            pass
+
+    @staticmethod
+    def _get_event_extra(event: any, key: str, default=None):
+        if event is None:
+            return default
+        actual_event = getattr(event, "event", event)
+        try:
+            getter = getattr(actual_event, "get_extra", None)
+            if callable(getter):
+                return getter(key, default)
+        except Exception:
+            pass
+        try:
+            extras = getattr(actual_event, "_extras", None)
+            if isinstance(extras, dict):
+                return extras.get(key, default)
+        except Exception:
+            pass
+        return default
+
+    def _event_uses_watcher_primary(self, event: any, cid: str | None = None) -> bool:
+        if not self.config.get("realtime_recording", True):
+            return False
+        if not self._realtime_watcher_ready:
+            return False
+        flag = self._get_event_extra(event, "aplr_watcher_primary", None)
+        if flag is not None:
+            return bool(flag)
+        # No request-phase decision was recorded (for example a direct
+        # third-party/no-conversation hook invocation). Prefer the hook
+        # fallback so the message is not lost if the official history is
+        # never written.
+        return False
 
     @staticmethod
     def _extract_conversation_id_sync(event: any = None, req: any = None) -> str | None:
@@ -814,12 +1214,13 @@ class LocalReminiscencePlugin(Star):
             return None
         actual_event = getattr(event, "event", event)
         if hasattr(actual_event, "get_extra"):
-            try:
-                cid = actual_event.get_extra("conversation_id")
-                if cid:
-                    return str(cid)
-            except Exception:
-                pass
+            for key in ("aplr_conversation_id", "conversation_id"):
+                try:
+                    cid = actual_event.get_extra(key)
+                    if cid:
+                        return str(cid)
+                except Exception:
+                    pass
         cid = getattr(actual_event, "conversation_id", None)
         if cid:
             return str(cid)
@@ -843,29 +1244,201 @@ class LocalReminiscencePlugin(Star):
                     pass
         return None
 
+    async def _get_session_conversation_id(self, unified_id: str | None) -> str | None:
+        if not unified_id or getattr(self, "context", None) is None:
+            return None
+        conv_mgr = getattr(self.context, "conversation_manager", None)
+        if conv_mgr is None or not hasattr(conv_mgr, "get_curr_conversation_id"):
+            return None
+        try:
+            cid = await conv_mgr.get_curr_conversation_id(unified_id)
+            return str(cid) if cid else None
+        except Exception:
+            return None
+
     @staticmethod
     def _group_conversations_by_session(
         conversations: list[dict],
     ) -> list[tuple[str | None, list[dict]]]:
-        """按 conversation_id 对同一渠道内的消息分组，避免多会话内容交错混在一起"""
-        distinct_cids = {
-            m.get("conversation_id")
-            for m in conversations
-            if isinstance(m, dict) and m.get("conversation_id")
-        }
-        if len(distinct_cids) <= 1:
-            only_cid = next(iter(distinct_cids), None)
-            return [(only_cid, conversations)]
+        return group_conversations_by_session(conversations)
 
-        grouped: dict[str | None, list[dict]] = {}
-        order: list[str | None] = []
-        for msg in conversations:
-            cid = msg.get("conversation_id") if isinstance(msg, dict) else None
-            if cid not in grouped:
-                grouped[cid] = []
-                order.append(cid)
-            grouped[cid].append(msg)
-        return [(cid, grouped[cid]) for cid in order]
+    def _proactive_log_path(self, date_str: str, unified_id: str) -> Path:
+        safe_id = unified_id.replace(":", "_") if unified_id else "unknown"
+        return self.dialog_folder / f"{date_str}_proactive_{safe_id}.json"
+
+    def _append_proactive_message_sync(
+        self,
+        log_file: Path,
+        date_str: str,
+        unified_id: str,
+        role: str,
+        content: str,
+        timestamp: str,
+        conversation_id: str | None,
+    ) -> None:
+        data = self._load_dialog_json_sync(log_file)
+        entry = {
+            "timestamp": timestamp,
+            "role": role,
+            "content": content,
+            "source": "proactive",
+        }
+        if conversation_id:
+            entry["conversation_id"] = str(conversation_id)
+        key = (
+            str(entry["timestamp"]),
+            str(entry["role"]),
+            str(entry["content"]),
+        )
+        existing_keys = {
+            (
+                str(m.get("timestamp", "")),
+                str(m.get("role", "")),
+                str(m.get("content", "")),
+            )
+            for m in data["conversations"]
+            if isinstance(m, dict)
+        }
+        if key not in existing_keys:
+            data["conversations"].append(entry)
+
+        metadata = data["metadata"]
+        metadata.setdefault("date", date_str)
+        metadata["platform"] = "AstrBot"
+        metadata["session_id"] = unified_id
+        metadata["source"] = "proactive"
+        metadata["chat_type"] = (
+            "group" if "GroupMessage" in unified_id else "private"
+        )
+        metadata["total_messages"] = len(data["conversations"])
+        metadata.setdefault(
+            "created_at",
+            self._now_local()
+            .replace(tzinfo=None)
+            .isoformat(timespec="seconds"),
+        )
+        self._write_dialog_json_sync(log_file, data)
+
+    async def _append_proactive_message_log(
+        self,
+        unified_id: str,
+        role: str,
+        content: str,
+        conversation_id: str | None = None,
+    ):
+        """Record a successful proactive send into the target session's log.
+
+        With realtime recording enabled the message is appended directly to
+        the target session's dialog JSON (which may differ from the current
+        session). With realtime recording disabled it is kept in the separate
+        per-date proactive outbox so daily summaries can still include it.
+        """
+        try:
+            if not unified_id or not content:
+                return
+            now = self._now_local()
+            date_str = self._get_logical_date(now)
+            timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+            if self.config.get("realtime_recording", True):
+                entry = {
+                    "timestamp": timestamp,
+                    "role": role,
+                    "content": content,
+                    "source": "proactive",
+                    "fingerprint": entry_fingerprint(str(role), str(content)),
+                }
+                if conversation_id:
+                    entry["conversation_id"] = str(conversation_id)
+                meta = {
+                    "chat_type": (
+                        "group" if "GroupMessage" in unified_id else "private"
+                    )
+                }
+                await self._apply_dialog_delta(
+                    unified_id,
+                    conversation_id,
+                    [entry],
+                    meta=meta,
+                )
+                return
+            folder = self.dialog_folder
+            folder.mkdir(parents=True, exist_ok=True)
+            log_file = self._proactive_log_path(date_str, unified_id)
+            lock = self._get_dialog_file_lock(log_file)
+            async with lock:
+                await asyncio.to_thread(
+                    self._append_proactive_message_sync,
+                    log_file,
+                    date_str,
+                    unified_id,
+                    role,
+                    content,
+                    timestamp,
+                    conversation_id,
+                )
+        except Exception as e:
+            logger.error(
+                f"[APLR] _append_proactive_message_log 遭遇不可期异常 (不影响聊天进程): {e}"
+            )
+
+    def _load_proactive_messages(self, date_str: str, unified_id: str) -> list:
+        path = self._proactive_log_path(date_str, unified_id)
+        if not path.exists():
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            conversations = data.get("conversations", [])
+            if isinstance(conversations, list):
+                return [m for m in conversations if isinstance(m, dict)]
+        except Exception as e:
+            logger.error(f"[APLR] 读取主动消息日志失败 ({path}): {e}")
+        return []
+
+    @staticmethod
+    def _merge_dialog_messages(*message_lists) -> list:
+        return merge_message_lists(*message_lists)
+
+    def _resolve_scene_info(
+        self,
+        target_user_id: str,
+        meta: dict,
+        date_str: str,
+        exclude_path: Path = None,
+    ) -> str:
+        """Build the scene label for a dialog header, with safe group fallback."""
+        meta = meta if isinstance(meta, dict) else {}
+        g_name = meta.get("group_name")
+        n_name = meta.get("nickname")
+        c_type = meta.get("chat_type")
+
+        is_group_by_session = "GroupMessage" in (target_user_id or "")
+        is_friend_by_session = "FriendMessage" in (target_user_id or "")
+        is_group_scene = c_type == "group" or is_group_by_session
+        is_private_scene = c_type == "private" or is_friend_by_session
+        specific_id = (
+            target_user_id.split(":")[-1]
+            if target_user_id and ":" in target_user_id
+            else (target_user_id or "")
+        )
+
+        if not g_name and is_group_scene:
+            g_name = find_historical_group_name(
+                self.dialog_folder,
+                date_str,
+                target_user_id,
+                exclude_path=exclude_path,
+            )
+
+        if is_group_scene:
+            return f"群聊：{g_name}" if g_name else f"群聊 (ID: {specific_id})"
+        if is_private_scene:
+            return f"与 {n_name} 的私聊" if n_name else f"私聊 (ID: {specific_id})"
+        if g_name:
+            return f"群聊：{g_name}"
+        if n_name:
+            return f"与 {n_name} 的私聊"
+        return f"私聊：{target_user_id}"
 
     def _get_unified_id(self, event: any) -> str:
         """从各种可能的事件对象中安全获取 unified_id"""
@@ -952,7 +1525,7 @@ class LocalReminiscencePlugin(Star):
         """在生成回复前注入历史记忆，帮助 AI 维持长期记忆"""
         # 如果未开启实时记录且不需要注入逻辑，理论上可以跳过大半，但注入逻辑是核心功能，所以只在记录处检查。
 
-        # 记录用户消息（实时记录模式）
+        # 记录用户消息（实时记录兜底模式）
         try:
             unified_id = self._get_unified_id(event) or "system"
             actual_event = getattr(event, "event", event)
@@ -962,31 +1535,55 @@ class LocalReminiscencePlugin(Star):
                 else False
             )
 
-            is_realtime_enabled = self.config.get("realtime_recording", False)
+            is_realtime_enabled = self.config.get("realtime_recording", True)
             is_cron_history_enabled = self.config.get("day_boundary_config", {}).get(
                 "insert_cron_to_chat_history", False
             )
 
             if is_realtime_enabled or (is_cron_history_enabled and is_cron):
+                _req_hint = kwargs.get("req")
+                if not _req_hint:
+                    for arg in args:
+                        if isinstance(arg, ProviderRequest):
+                            _req_hint = arg
+                            break
+                if _req_hint is None and args:
+                    _req_hint = args[0] if isinstance(args[0], ProviderRequest) else None
                 if self._is_session_matching(unified_id):
-                    nickname = self._get_sender_nickname(event)
-                    text = (
-                        actual_event.get_plain_text()
-                        if hasattr(actual_event, "get_plain_text")
-                        else getattr(actual_event, "message_str", "")
+                    conv_id = await self._get_conversation_id(
+                        event, unified_id, req=_req_hint
                     )
-                    if text:
-                        _req_hint = kwargs.get("req") or (args[0] if args else None)
-                        conv_id = await self._get_conversation_id(
-                            event, unified_id, req=_req_hint
+                    req_has_conversation = True
+                    if _req_hint is not None and hasattr(_req_hint, "conversation"):
+                        req_has_conversation = (
+                            getattr(_req_hint, "conversation", None) is not None
                         )
-                        self._append_to_realtime_log(
-                            unified_id,
-                            nickname,
-                            text,
-                            event=event,
-                            conversation_id=conv_id,
+                    watcher_primary = bool(
+                        is_realtime_enabled
+                        and self._realtime_watcher_ready
+                        and conv_id
+                        and not is_cron
+                        and req_has_conversation
+                    )
+                    self._set_event_extra(event, "aplr_conversation_id", conv_id)
+                    self._set_event_extra(
+                        event, "aplr_watcher_primary", watcher_primary
+                    )
+                    if not watcher_primary:
+                        nickname = self._get_sender_nickname(event)
+                        text = (
+                            actual_event.get_plain_text()
+                            if hasattr(actual_event, "get_plain_text")
+                            else getattr(actual_event, "message_str", "")
                         )
+                        if text:
+                            await self._append_to_realtime_log(
+                                unified_id,
+                                nickname,
+                                text,
+                                event=event,
+                                conversation_id=conv_id,
+                            )
         except Exception as e:
             logger.error(f"[APLR] 实时记录用户消息异常 (不影响聊天): {e}")
 
@@ -1056,7 +1653,7 @@ class LocalReminiscencePlugin(Star):
 
                     if summaries:
                         memory_text += "### 最近3天的深度回忆\n"
-                        now = datetime.now()
+                        now = self._now_local()
                         for s in summaries:
                             # 计算日期差距
                             try:
@@ -1683,11 +2280,17 @@ class LocalReminiscencePlugin(Star):
                         history = []
                 for r in records:
                     history.append({"role": r["role"], "content": r["content"]})
-                await conv_mgr.update_conversation(
-                    unified_msg_origin=umo,
-                    conversation_id=conv.cid,
-                    history=history,
-                )
+                token = _APLR_SELF_HISTORY_WRITE.set(True)
+                try:
+                    await conv_mgr.update_conversation(
+                        unified_msg_origin=umo,
+                        conversation_id=conv.cid,
+                        history=history,
+                    )
+                finally:
+                    _APLR_SELF_HISTORY_WRITE.reset(token)
+                self._suppress_watcher_turns(conv.cid, records)
+                await self._save_watcher_state_quietly()
                 logger.info(
                     f"[APLR][fallback] Flushed {len(records)} stale cron records to {conv.cid}"
                 )
@@ -1711,7 +2314,7 @@ class LocalReminiscencePlugin(Star):
                 else False
             )
 
-            is_realtime_enabled = self.config.get("realtime_recording", False)
+            is_realtime_enabled = self.config.get("realtime_recording", True)
             is_cron_history_enabled = self.config.get("day_boundary_config", {}).get(
                 "insert_cron_to_chat_history", False
             )
@@ -1755,10 +2358,13 @@ class LocalReminiscencePlugin(Star):
                 )
 
             conv_id = await self._get_conversation_id(event, unified_id)
+            if not is_cron and self._event_uses_watcher_primary(event, conv_id):
+                # 官方对话历史写入已由 HistoryWatcher 捕获，钩子不再重复记录
+                return
             if is_cron:
                 # 3. 对于cron job中的AI说话和reasoning_content其实都是思考，在这种情况下可以把reasoning_content记作深层思考，其他内容记做浅层思考
                 if think_content:
-                    self._append_to_realtime_log(
+                    await self._append_to_realtime_log(
                         unified_id,
                         ai_name,
                         f"(深层思考: {think_content.strip()})",
@@ -1770,7 +2376,7 @@ class LocalReminiscencePlugin(Star):
                 if text:
                     text = text.strip()
                     if text and not text.startswith("I finished this job"):
-                        self._append_to_realtime_log(
+                        await self._append_to_realtime_log(
                             unified_id,
                             ai_name,
                             f"(浅层思考: {text})",
@@ -1779,7 +2385,7 @@ class LocalReminiscencePlugin(Star):
                         )
             else:
                 if think_content:
-                    self._append_to_realtime_log(
+                    await self._append_to_realtime_log(
                         unified_id,
                         ai_name,
                         f"(思考: {think_content.strip()})",
@@ -1793,7 +2399,7 @@ class LocalReminiscencePlugin(Star):
                     text = text.strip()
                     # 过滤掉 APLR 内部可能产生的空回复或标记
                     if text and not text.startswith("I finished this job"):
-                        self._append_to_realtime_log(
+                        await self._append_to_realtime_log(
                             unified_id,
                             ai_name,
                             text,
@@ -1802,6 +2408,26 @@ class LocalReminiscencePlugin(Star):
                         )
         except Exception as e:
             logger.error(f"[APLR] 实时记录 AI 回复异常 (不影响聊天): {e}")
+
+    def _suppress_watcher_turns(self, cid: str | None, turns: list[dict]) -> None:
+        if not cid or not turns:
+            return
+        watcher = self._history_watcher
+        if watcher is None or not self._realtime_watcher_ready:
+            return
+        try:
+            watcher.suppress_turns(str(cid), turns)
+        except Exception as e:
+            logger.warning(f"[APLR] 标记自写聊天记录以供监听忽略失败: {e}")
+
+    async def _save_watcher_state_quietly(self) -> None:
+        watcher = self._history_watcher
+        if watcher is None or not self._realtime_watcher_ready:
+            return
+        try:
+            await watcher.save_state()
+        except Exception as e:
+            logger.warning(f"[APLR] 保存实时监听状态失败: {e}")
 
     async def _on_agent_done_handler(
         self, event: any, run_context: any, response: any, *args, **kwargs
@@ -1866,11 +2492,17 @@ class LocalReminiscencePlugin(Star):
                         )
 
                     # Update the official conversation store
-                    await conv_mgr.update_conversation(
-                        unified_msg_origin=umo,
-                        conversation_id=conv.cid,
-                        history=history,
-                    )
+                    token = _APLR_SELF_HISTORY_WRITE.set(True)
+                    try:
+                        await conv_mgr.update_conversation(
+                            unified_msg_origin=umo,
+                            conversation_id=conv.cid,
+                            history=history,
+                        )
+                    finally:
+                        _APLR_SELF_HISTORY_WRITE.reset(token)
+                    self._suppress_watcher_turns(conv.cid, records)
+                    await self._save_watcher_state_quietly()
                     logger.info(
                         f"[APLR] 成功将 {len(records)} 条 Cron Job 完整交互记录延迟并写入 {conv.cid} 官方聊天记录数据库"
                     )
@@ -1892,7 +2524,7 @@ class LocalReminiscencePlugin(Star):
 
     @filter.on_llm_tool_respond()
     async def on_llm_tool_respond(self, event: any, *args, **kwargs):
-        """记录工具调用活动（实时模式）"""
+        """记录工具调用活动，并独立记录 send_message_to_user 的主动消息。"""
         try:
             if not event:
                 return
@@ -1903,19 +2535,14 @@ class LocalReminiscencePlugin(Star):
                 else False
             )
 
-            is_realtime_enabled = self.config.get("realtime_recording", False)
+            is_realtime_enabled = self.config.get("realtime_recording", True)
             is_cron_history_enabled = self.config.get("day_boundary_config", {}).get(
                 "insert_cron_to_chat_history", False
             )
 
-            if not (is_realtime_enabled or (is_cron_history_enabled and is_cron)):
-                return
-
             unified_id = self._get_unified_id(event) or "system"
-            if not self._is_session_matching(unified_id):
-                return
-
             ai_name = self.ai_name
+            conv_id = await self._get_conversation_id(event, unified_id)
 
             # 优先使用单独传参，否则尝试从事件对象或 kwargs 获取
             # args[0] 是 tool_name, args[1] 是 args, args[2] 是 result (如果是通过位置参数传递)
@@ -1930,20 +2557,19 @@ class LocalReminiscencePlugin(Star):
             tool_args = kwargs.get("args") or (
                 args[1] if len(args) > 1 else getattr(event, "args", {})
             )
+            if isinstance(tool_args, str):
+                try:
+                    parsed_args = json.loads(tool_args)
+                    if isinstance(parsed_args, dict):
+                        tool_args = parsed_args
+                except Exception:
+                    pass
+            if not isinstance(tool_args, dict):
+                tool_args = {}
+
             result = kwargs.get("result") or (
                 args[2] if len(args) > 2 else getattr(event, "result", "")
             )
-
-            # 记录调用描述
-            try:
-                args_str = json.dumps(tool_args, ensure_ascii=False)
-            except:
-                args_str = str(tool_args)
-
-            if len(args_str) > 200:
-                args_str = args_str[:200] + "..."
-            call_desc = f"(操作: 调用函数: {tool_name}({args_str}))"
-            self._append_to_realtime_log(unified_id, ai_name, call_desc, event=event)
 
             # 记录结果中的异常情况
             is_error = None
@@ -1973,33 +2599,72 @@ class LocalReminiscencePlugin(Star):
                 elif "isError=True" in res_str or "is_error=True" in res_str:
                     is_error = True
 
-            if is_error is False:
-                # 明确为成功，不记录失败
-                pass
-            elif is_error is True:
-                # 明确为失败
-                self._append_to_realtime_log(
-                    unified_id, ai_name, "(操作失败: Error)", event=event
-                )
-            else:
-                # 兜底：无明确 is_error 标识时，通过正则做模糊判断，并清洗掉 status / flag 字样
-                clean_res_str = res_str
-                clean_res_str = re.sub(
-                    r"is_?error\s*=\s*\w+", "", clean_res_str, flags=re.IGNORECASE
+            should_record_activity = is_realtime_enabled or (
+                is_cron_history_enabled and is_cron
+            )
+            watcher_primary = bool(
+                not is_cron
+                and should_record_activity
+                and self._event_uses_watcher_primary(event, conv_id)
+            )
+            if (
+                should_record_activity
+                and not watcher_primary
+                and self._is_session_matching(unified_id)
+            ):
+                # 记录调用描述
+                try:
+                    args_str = json.dumps(tool_args, ensure_ascii=False)
+                except Exception:
+                    args_str = str(tool_args)
+
+                if len(args_str) > 200:
+                    args_str = args_str[:200] + "..."
+                call_desc = f"(操作: 调用函数: {tool_name}({args_str}))"
+                await self._append_to_realtime_log(
+                    unified_id,
+                    ai_name,
+                    call_desc,
+                    event=event,
+                    conversation_id=conv_id,
                 )
 
-                error_re = re.compile(
-                    r"(error|failed|exception|超时|失败|not found|insufficient|denied)",
-                    re.IGNORECASE,
-                )
-                match = error_re.search(clean_res_str)
-                if match:
-                    keyword = match.group(0).strip()
-                    self._append_to_realtime_log(
-                        unified_id, ai_name, f"(操作失败: {keyword})", event=event
+                if is_error is False:
+                    # 明确为成功，不记录失败
+                    pass
+                elif is_error is True:
+                    # 明确为失败
+                    await self._append_to_realtime_log(
+                        unified_id,
+                        ai_name,
+                        "(操作失败: Error)",
+                        event=event,
+                        conversation_id=conv_id,
+                    )
+                else:
+                    # 兜底：无明确 is_error 标识时，通过正则做模糊判断，并清洗掉 status / flag 字样
+                    clean_res_str = res_str
+                    clean_res_str = re.sub(
+                        r"is_?error\s*=\s*\w+", "", clean_res_str, flags=re.IGNORECASE
                     )
 
-            # 4. 特殊处理 send_message_to_user 工具：记录 AI 发送给用户的真实话语
+                    error_re = re.compile(
+                        r"(error|failed|exception|超时|失败|not found|insufficient|denied)",
+                        re.IGNORECASE,
+                    )
+                    match = error_re.search(clean_res_str)
+                    if match:
+                        keyword = match.group(0).strip()
+                        await self._append_to_realtime_log(
+                            unified_id,
+                            ai_name,
+                            f"(操作失败: {keyword})",
+                            event=event,
+                            conversation_id=conv_id,
+                        )
+
+            # 特殊处理 send_message_to_user：开启实时记录时写入目标会话的
+            # dialog JSON，关闭时写入目标会话的主动消息 outbox 供每日总结合并读取。
             if tool_name == "send_message_to_user" and is_error is not True:
                 try:
                     target_session = tool_args.get("session")
@@ -2021,6 +2686,8 @@ class LocalReminiscencePlugin(Star):
                                     msg_parts.append("[图片]")
                                 elif type_ == "record":
                                     msg_parts.append("[语音消息]")
+                                elif type_ == "video":
+                                    msg_parts.append("[视频]")
                                 elif type_ == "file":
                                     name = (
                                         msg.get("text")
@@ -2038,9 +2705,21 @@ class LocalReminiscencePlugin(Star):
                                     )
 
                         sent_text = "".join(msg_parts).strip()
-                        if sent_text and not res_str.strip().startswith("error:"):
-                            self._append_to_realtime_log(
-                                target_unified_id, ai_name, sent_text, event=event
+                        if sent_text and not res_str.strip().lower().startswith(
+                            "error:"
+                        ):
+                            target_cid = (
+                                conv_id
+                                if target_unified_id == unified_id
+                                else await self._get_session_conversation_id(
+                                    target_unified_id
+                                )
+                            )
+                            await self._append_proactive_message_log(
+                                target_unified_id,
+                                ai_name,
+                                sent_text,
+                                conversation_id=target_cid,
                             )
                 except Exception as sexc:
                     logger.error(
@@ -2186,21 +2865,33 @@ class LocalReminiscencePlugin(Star):
                 )
                 return
 
-            effective_ids = self._get_effective_user_ids(date_str)
+            effective_ids = await asyncio.to_thread(
+                self._get_effective_user_ids, date_str
+            )
             extracted_users, empty_users = [], []
             for target_user_id in effective_ids:
-                msg_count = clean_dialogue_with_different_limits(
-                    db_path=core_db_path,
-                    output_dir=self.dialog_folder,
-                    username=self.username,
-                    ai_name=self.ai_name,
-                    platform="AstrBot",
-                    target_date=date_str,
-                    target_user_id=target_user_id,
-                    day_boundary_config=self.config.get("day_boundary_config", {}),
-                )
                 safe_id = target_user_id.replace(":", "_") if target_user_id else ""
                 dialog_file = self.dialog_folder / f"{date_str}_dialog_{safe_id}.json"
+                lock = self._get_dialog_file_lock(dialog_file)
+                async with lock:
+                    msg_count = await asyncio.to_thread(
+                        clean_dialogue_with_different_limits,
+                        db_path=core_db_path,
+                        output_dir=self.dialog_folder,
+                        username=self.username,
+                        ai_name=self.ai_name,
+                        platform="AstrBot",
+                        target_date=date_str,
+                        target_user_id=target_user_id,
+                        day_boundary_config=self.config.get(
+                            "day_boundary_config", {}
+                        ),
+                        merge_existing=True,
+                        timezone=self._get_bot_timezone(),
+                        include_compression_summary=not bool(
+                            self.config.get("realtime_recording", True)
+                        ),
+                    )
                 if msg_count and dialog_file.exists():
                     extracted_users.append(f"{target_user_id} ({msg_count} 条)")
                 else:
@@ -2744,7 +3435,7 @@ class LocalReminiscencePlugin(Star):
                 logger.debug(f"[APLR] 无效的回想模式 '{mode}'，已回退到系统默认权重。")
 
         # 计算每个事件的权重
-        now = datetime.now().date()
+        now = self._now_local().date()
         weights = []
         for ev in events:
             try:
@@ -3073,7 +3764,7 @@ class LocalReminiscencePlugin(Star):
 
             num_to_sample = min(len(events), 5)
             if num_to_sample < len(events):
-                now = datetime.now().date()
+                now = self._now_local().date()
                 weights = []
                 for ev in events:
                     try:
@@ -3161,7 +3852,7 @@ class LocalReminiscencePlugin(Star):
 
         # 3. 统一评分竞技场
         candidates = []
-        now = datetime.now().date()
+        now = self._now_local().date()
 
         # 批量取事件，避免检索循环里逐条 SQLite 往返
         event_ids = [res["id"] for res in search_results if res["type"] == "event"]
@@ -3576,7 +4267,7 @@ class LocalReminiscencePlugin(Star):
 
     def _rank_events(self, events: List[dict], query: str = "") -> List[dict]:
         """按照距今日期差、事件重要性、情感强度、关键词匹配度、连贯性以及强化计数进行综合排序"""
-        now = datetime.now().date()
+        now = self._now_local().date()
 
         # 预处理：计算局部关键词权重 (Simple Local IDF)
         word_weights = self._compute_word_weights(events, query)
@@ -3676,7 +4367,7 @@ class LocalReminiscencePlugin(Star):
         if n >= len(events):
             return events
 
-        now = datetime.now().date()
+        now = self._now_local().date()
         w_time = self.config.get("weight_time", 1.0)
         w_importance = self.config.get("weight_importance", 1.0)
         w_intensity = self.config.get("weight_emotional_intensity", 1.0)
@@ -3886,11 +4577,11 @@ class LocalReminiscencePlugin(Star):
             if args:
                 date_str = args[0]
             else:
-                date_str = self._get_logical_date(datetime.now())
+                date_str = self._get_logical_date(self._now_local())
 
         # 再次确保 date_str 是有效的字符串（处理 AI 可能传回的空字符串）
         if not date_str or not date_str.strip():
-            date_str = self._get_logical_date(datetime.now())
+            date_str = self._get_logical_date(self._now_local())
 
         # 并发保护：同一日期同时只允许一个总结任务运行
         lock_key = date_str
@@ -3911,37 +4602,9 @@ class LocalReminiscencePlugin(Star):
 
     async def _daily_summary_logic_inner(self, event: AstrMessageEvent, date_str: str):
 
-        effective_user_ids = self._get_effective_user_ids(date_str)
-
-        # 检查是否已经存在该日期的实时记录 JSON
-        folder = self.dialog_folder
-        json_pattern = f"{date_str}_dialog_*.json"
-        has_local_json = any(folder.glob(json_pattern))
-
-        # 如果没有本地记录文件，则尝试从核心数据库提取（保底逻辑）
-        if not has_local_json:
-            try:
-                # 核心数据库通常位于 data/data_v4.db
-                core_db_path = self.core_db_path
-                if core_db_path.exists():
-                    logger.info(
-                        f"[APLR] 未找到日期 {date_str} 的记录文件，正在尝试从核心数据库提取..."
-                    )
-                    for target_user_id in effective_user_ids:
-                        clean_dialogue_with_different_limits(
-                            db_path=core_db_path,
-                            output_dir=self.dialog_folder,
-                            username=self.username,
-                            ai_name=self.ai_name,
-                            platform="AstrBot",
-                            target_date=date_str,
-                            target_user_id=target_user_id,
-                            day_boundary_config=self.config.get(
-                                "day_boundary_config", {}
-                            ),
-                        )
-            except Exception as e:
-                logger.error(f"保底提取聊天记录失败: {e}")
+        effective_user_ids = await asyncio.to_thread(
+            self._get_effective_user_ids, date_str
+        )
 
         try:
             datetime.strptime(date_str, "%Y-%m-%d")
@@ -3958,150 +4621,124 @@ class LocalReminiscencePlugin(Star):
         conversation_chunks = []
         found_any = False
 
+        # 配置项沿用旧名以兼容已有配置，按 UTF-8 字节折算为目标字符预算；
+        # 分块允许最多 20% 软超限，时间间隔仅在需要切分时作为优先断点。
         max_kb = self.config.get("max_dialogue_kb_per_summary", 40)
-        gap_hours = self.config.get("chunk_time_gap_hours", 1.0)
-
-        current_chunk = []
-        current_size = 0.0
-        last_time = None
+        try:
+            max_kb = float(max_kb)
+        except (TypeError, ValueError):
+            max_kb = 40.0
+        max_chars = max(200, int(max_kb * 1024 / 3))
+        chunk_time_gap_hours = self.config.get("chunk_time_gap_hours", 1.0)
+        try:
+            chunk_time_gap_hours = float(chunk_time_gap_hours)
+        except (TypeError, ValueError):
+            chunk_time_gap_hours = 1.0
+        realtime_enabled = bool(self.config.get("realtime_recording", True))
+        include_compression_summary = not realtime_enabled
 
         for target_user_id in effective_user_ids:
             safe_id = target_user_id.replace(":", "_") if target_user_id else ""
             dialog_file = self.dialog_folder / f"{date_str}_dialog_{safe_id}.json"
-            if not dialog_file.exists():
-                # 如果没找到，尝试提取一次（可能是补录历史记录）
+            proactive_messages = await asyncio.to_thread(
+                self._load_proactive_messages, date_str, target_user_id
+            )
+
+            # 始终以实时日志为主、核心数据库为补缺来源按指纹合并，
+            # 既保留压缩前的实时消息，也补齐实时监听漏掉或离线的记录。
+            core_db_path = self.core_db_path
+            lock = self._get_dialog_file_lock(dialog_file)
+            async with lock:
+                if core_db_path.exists():
+                    try:
+                        await asyncio.to_thread(
+                            clean_dialogue_with_different_limits,
+                            db_path=core_db_path,
+                            output_dir=self.dialog_folder,
+                            username=self.username,
+                            ai_name=self.ai_name,
+                            platform="AstrBot",
+                            target_date=date_str,
+                            target_user_id=target_user_id,
+                            day_boundary_config=self.config.get(
+                                "day_boundary_config", {}
+                            ),
+                            merge_existing=True,
+                            timezone=self._get_bot_timezone(),
+                            include_compression_summary=include_compression_summary,
+                        )
+                    except Exception as e:
+                        logger.error(f"提取聊天记录失败: {e}")
                 try:
-                    core_db_path = self.core_db_path
-                    clean_dialogue_with_different_limits(
-                        db_path=core_db_path,
-                        output_dir=self.dialog_folder,
-                        username=self.username,
-                        ai_name=self.ai_name,
-                        platform="AstrBot",
-                        target_date=date_str,
-                        target_user_id=target_user_id,
-                        day_boundary_config=self.config.get("day_boundary_config", {}),
+                    data, dialog_exists = await asyncio.to_thread(
+                        self._read_dialog_for_summary_sync, dialog_file
                     )
                 except Exception as e:
-                    logger.error(f"提取聊天记录失败: {e}")
-
-                # 提取后再检查一次
-                if not dialog_file.exists():
-                    # logger.info(f"[APLR] 未读取 {date_str} ({target_user_id}) 的聊天记录，路径: {dialog_file}")
+                    logger.info(
+                        f"[APLR] 读取记录 ({target_user_id}) 的时候出了点小状况：{e}"
+                    )
                     continue
 
-            # 读取聊天记录
+            metadata = data.get("metadata") if isinstance(data, dict) else {}
+            if isinstance(metadata, dict) and metadata.get(
+                "compression_summary_detected"
+            ):
+                if include_compression_summary:
+                    logger.info(
+                        f"[APLR] {date_str} 会话 {target_user_id} 的核心历史包含上下文压缩摘要，"
+                        "当前未开启实时记录，已将压缩摘要作为历史上下文纳入每日总结。"
+                    )
+                else:
+                    logger.warning(
+                        f"[APLR] {date_str} 会话 {target_user_id} 的核心历史包含上下文压缩摘要，"
+                        "压缩前的原始消息若未由实时记录保存则无法恢复。"
+                    )
+
+            # 读取聊天记录；主动消息 outbox 与本地/核心库记录合并
             try:
-                with open(dialog_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                conversations = data.get("conversations", [])
+                conversations = self._merge_dialog_messages(
+                    data.get("conversations", []), proactive_messages
+                )
+                conversations = normalize_message_timestamps(
+                    conversations, self._get_bot_timezone()
+                )
+                if not include_compression_summary:
+                    conversations = [
+                        msg
+                        for msg in conversations
+                        if not is_synthetic_compression_summary_entry(msg)
+                    ]
                 if conversations:
                     found_any = True
 
-                    # 预估文件大小 (KB)
-                    file_text_list = [
-                        f"[{m.get('timestamp', '')}] {m.get('role', 'unknown')}: {m.get('content', '')}\n"
-                        for m in conversations
-                    ]
-                    file_size_kb = len("".join(file_text_list).encode("utf-8")) / 1024.0
-                    is_small_file = file_size_kb < (max_kb / 4.0)
-
-                    # 检查是否需要在进入新文件前切分（如果当前分段已经满了）
-                    # 即使没有时间间隔，如果已经达到上限，也应该在文件边界切分，避免分段过大
-                    if current_chunk and current_size >= max_kb:
-                        conversation_chunks.append("".join(current_chunk))
-                        current_chunk = []
-                        current_size = 0.0
-
                     # 添加包含详细场景元数据的对话提示头，精准指导AI
-                    meta = data.get("metadata", {})
-                    g_name = meta.get("group_name")
-                    n_name = meta.get("nickname")
-                    c_type = meta.get("chat_type")
-
-                    # Session ID 判定做双重加固
-                    is_group_by_session = "GroupMessage" in (target_user_id or "")
-                    is_friend_by_session = "FriendMessage" in (target_user_id or "")
-                    specific_id = (
-                        target_user_id.split(":")[-1]
-                        if target_user_id and ":" in target_user_id
-                        else (target_user_id or "")
+                    info_str = await asyncio.to_thread(
+                        self._resolve_scene_info,
+                        target_user_id,
+                        metadata if isinstance(metadata, dict) else {},
+                        date_str,
+                        exclude_path=dialog_file if dialog_exists else None,
                     )
-
-                    if g_name:
-                        info_str = f"群聊：{g_name}"
-                    elif n_name:
-                        info_str = f"与 {n_name} 的私聊"
-                    elif c_type == "group" or is_group_by_session:
-                        info_str = f"群聊 (ID: {specific_id})"
-                    elif c_type == "private" or is_friend_by_session:
-                        info_str = f"私聊 (ID: {specific_id})"
-                    else:
-                        info_str = f"私聊：{target_user_id}"
 
                     session_groups = self._group_conversations_by_session(conversations)
                     multi_session = len(session_groups) > 1
                     for sub_cid, session_msgs in session_groups:
-                        session_tag = (
-                            f" | 子会话: {sub_cid}"
-                            if multi_session and sub_cid
-                            else ""
-                        )
-                        header = (
-                            f"\n=== 对话场景: [{info_str}] (会话ID: {target_user_id}{session_tag}) ===\n"
-                        )
-                        header_size = len(header.encode("utf-8")) / 1024.0
-                        current_chunk.append(header)
-                        current_size += header_size
-                        if multi_session:
-                            last_time = None
-
-                        for msg in session_msgs:
-                            timestamp = msg.get("timestamp", "")
-                            msg_text = (
-                                f"[{timestamp}] {msg.get('role', 'unknown')}: {msg.get('content', '')}\n"
+                        conversation_chunks.extend(
+                            chunk_session_messages(
+                                session_msgs,
+                                scene_info=info_str,
+                                session_id=target_user_id,
+                                date_str=date_str,
+                                sub_cid=sub_cid,
+                                multi_session=multi_session,
+                                max_chars=max_chars,
+                                time_gap_hours=chunk_time_gap_hours,
                             )
-                            msg_size = len(msg_text.encode("utf-8")) / 1024.0
-
-                            time_gap_exceeded = False
-                            if last_time and timestamp:
-                                try:
-                                    curr_t = datetime.strptime(
-                                        timestamp, "%Y-%m-%d %H:%M:%S"
-                                    )
-                                    prev_t = datetime.strptime(
-                                        last_time, "%Y-%m-%d %H:%M:%S"
-                                    )
-                                    if (curr_t - prev_t).total_seconds() > gap_hours * 3600:
-                                        time_gap_exceeded = True
-                                except:
-                                    pass
-
-                            # 核心逻辑：如果是小文件，则绝对不在此循环内切分（即挤一挤，不分段）
-                            if (
-                                not is_small_file
-                                and len(current_chunk) > 2
-                                and (current_size + msg_size > max_kb)
-                                and time_gap_exceeded
-                            ):
-                                conversation_chunks.append("".join(current_chunk))
-                                current_chunk = [
-                                    f"\n=== 对话场景: [{info_str}] (会话ID: {target_user_id}{session_tag}) (续) ===\n"
-                                ]
-                                current_size = (
-                                    len(current_chunk[0].encode("utf-8")) / 1024.0
-                                )
-
-                            current_chunk.append(msg_text)
-                            current_size += msg_size
-                            last_time = timestamp
+                        )
             except Exception as e:
                 logger.info(
                     f"[APLR] 读取记录 ({target_user_id}) 的时候出了点小状况：{e}"
                 )
-
-        if current_chunk:
-            conversation_chunks.append("".join(current_chunk))
 
         # 自动发现并注入额外的上下文文件 (*_context_*.txt)
         extra_contexts = []
@@ -4130,7 +4767,7 @@ class LocalReminiscencePlugin(Star):
         # 在发送给总结器之前，尝试注入 thoughts 插件的中期记忆
         # 仅当天（当前逻辑日或刚结束的逻辑日）注入；总结历史日期时跳过，避免当下思考污染历史总结
         is_current_day = date_str in (
-            self._get_logical_date(datetime.now()),
+            self._get_logical_date(self._now_local()),
             self._get_completed_logical_date(),
         )
         if conversation_chunks and is_current_day:
@@ -4635,8 +5272,406 @@ class LocalReminiscencePlugin(Star):
             resp += "\n使用 `/APLR_recall theme [主题ID]` 查看详情。"
             yield event.plain_result(resp)
 
+    # ------------------------------------------------------------ realtime watcher
+    @staticmethod
+    def _core_raw_hash(umo: str, raw: any) -> str:
+        if isinstance(raw, str):
+            raw_text = raw
+        elif isinstance(raw, bytes):
+            raw_text = raw.decode("utf-8", errors="replace")
+        else:
+            try:
+                raw_text = json.dumps(
+                    raw, ensure_ascii=False, sort_keys=True, default=str
+                )
+            except Exception:
+                raw_text = str(raw)
+        return hashlib.sha1(
+            f"{umo or ''}\x1f{raw_text}".encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def _decode_core_history_content(raw: any) -> list:
+        if raw is None:
+            return []
+        if isinstance(raw, list):
+            return raw
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            text = str(raw)
+        value = decode_json_unicode(text)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except Exception:
+                return []
+        return value if isinstance(value, list) else []
+
+    def _core_db_stat_signature(self):
+        path = self.core_db_path
+        sig = []
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(path) + suffix)
+            try:
+                st = p.stat()
+                sig.append((suffix, st.st_mtime_ns, st.st_size))
+            except Exception:
+                sig.append((suffix, None, None))
+        return tuple(sig)
+
+    def _scan_core_conversations_sync(self):
+        path = self.core_db_path
+        if not path.exists():
+            self._history_poll_hashes = {}
+            self._history_poll_stat = self._core_db_stat_signature()
+            return []
+        rows = []
+        conn = None
+        tmp_db = None
+        try:
+            # Capture the stat signature before querying. If a write lands
+            # between the query and stat capture, the next poll must still see
+            # a signature change instead of skipping the write forever.
+            poll_stat = self._core_db_stat_signature()
+            conn, tmp_db = self._open_core_db_readonly(path)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT conversation_id, user_id, content FROM conversations"
+            )
+            hashes = {}
+            for cid, umo, raw in cursor.fetchall():
+                if not cid:
+                    continue
+                cid_s = str(cid)
+                umo_s = str(umo or "")
+                rows.append(
+                    (cid_s, umo_s, self._decode_core_history_content(raw))
+                )
+                hashes[cid_s] = self._core_raw_hash(umo_s, raw)
+        except Exception as e:
+            logger.warning(f"[APLR] 扫描核心对话数据库失败: {e}")
+            return None
+        finally:
+            self._close_core_db_conn(conn, tmp_db)
+        self._history_poll_hashes = hashes
+        self._history_poll_stat = poll_stat
+        return rows
+
+    def _load_core_conversation_sync(self, cid: str):
+        path = self.core_db_path
+        if not path.exists():
+            return None
+        conn = None
+        tmp_db = None
+        try:
+            conn, tmp_db = self._open_core_db_readonly(path)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT user_id, content FROM conversations "
+                "WHERE conversation_id = ? LIMIT 1",
+                (str(cid),),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return (
+                str(row[0] or ""),
+                self._decode_core_history_content(row[1]),
+            )
+        except Exception as e:
+            logger.warning(f"[APLR] 读取核心会话 {cid} 失败: {e}")
+            raise
+        finally:
+            self._close_core_db_conn(conn, tmp_db)
+
+    async def _load_core_conversation_for_watcher(self, cid: str):
+        return await asyncio.to_thread(self._load_core_conversation_sync, cid)
+
+    def _poll_core_conversations_sync(self) -> list[str]:
+        path = self.core_db_path
+        if not path.exists():
+            return []
+        sig = self._core_db_stat_signature()
+        if sig == self._history_poll_stat:
+            return []
+        conn = None
+        tmp_db = None
+        try:
+            conn, tmp_db = self._open_core_db_readonly(path)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT conversation_id, user_id, content FROM conversations"
+            )
+            new_hashes = {}
+            changed = []
+            for cid, umo, raw in cursor.fetchall():
+                if not cid:
+                    continue
+                cid_s = str(cid)
+                umo_s = str(umo or "")
+                row_hash = self._core_raw_hash(umo_s, raw)
+                new_hashes[cid_s] = row_hash
+                if self._history_poll_hashes.get(cid_s) != row_hash:
+                    changed.append(cid_s)
+            self._history_poll_hashes = new_hashes
+            self._history_poll_stat = sig
+            return changed
+        except Exception as e:
+            logger.debug(f"[APLR] 轮询核心对话数据库失败: {e}")
+            return []
+        finally:
+            self._close_core_db_conn(conn, tmp_db)
+
+    async def _history_poll_loop(self):
+        while True:
+            try:
+                await asyncio.sleep(5)
+                if not self._realtime_watcher_ready:
+                    continue
+                changed = await asyncio.to_thread(
+                    self._poll_core_conversations_sync
+                )
+                watcher = self._history_watcher
+                if changed and watcher is not None:
+                    watcher.enqueue_many(changed)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"[APLR] 核心对话数据库轮询任务异常: {e}")
+
+    def _enqueue_history_cid(self, cid: str | None) -> None:
+        if not cid:
+            return
+        watcher = self._history_watcher
+        if watcher is not None:
+            watcher.enqueue(str(cid))
+
+    def _install_history_tap_method(self, obj, name: str, kind: str) -> None:
+        try:
+            current = getattr(obj, name)
+        except Exception:
+            return
+        restore_delete = name not in getattr(obj, "__dict__", {})
+        raw_previous = getattr(obj, "__dict__", {}).get(name)
+        original = current
+        if getattr(original, "_aplr_history_tap", False):
+            restore_delete = True
+            raw_previous = None
+            while getattr(original, "_aplr_history_tap", False):
+                nested = getattr(original, "_aplr_original", None)
+                if nested is None:
+                    break
+                original = nested
+        instance = self
+
+        @functools.wraps(getattr(original, "__func__", original))
+        async def wrapper(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            if _APLR_SELF_HISTORY_WRITE.get():
+                return result
+            try:
+                cid = None
+                history_supplied = False
+                values = {}
+                try:
+                    bound = inspect.signature(original).bind_partial(*args, **kwargs)
+                    values = bound.arguments
+                except Exception:
+                    values = {}
+                if kind == "update_conversation":
+                    history_supplied = (
+                        "history" in values and values.get("history") is not None
+                    )
+                    cid = values.get("conversation_id")
+                    if not cid:
+                        umo = values.get("unified_msg_origin")
+                        if umo and hasattr(obj, "get_curr_conversation_id"):
+                            try:
+                                cid = await obj.get_curr_conversation_id(umo)
+                            except Exception:
+                                cid = None
+                elif kind == "add_message_pair":
+                    cid = values.get("cid")
+                    history_supplied = bool(cid)
+                elif kind == "db_update_conversation":
+                    cid = values.get("cid")
+                    history_supplied = (
+                        "content" in values and values.get("content") is not None
+                    )
+                if history_supplied and cid:
+                    instance._enqueue_history_cid(cid)
+            except Exception as exc:
+                logger.warning(f"[APLR] 实时历史写入监听回调异常: {exc}")
+            return result
+
+        wrapper._aplr_history_tap = True
+        wrapper._aplr_original = original
+        wrapper._aplr_owner_id = id(self)
+        try:
+            setattr(obj, name, wrapper)
+        except Exception as e:
+            logger.warning(f"[APLR] 安装历史写入监听失败 {name}: {e}")
+            return
+        self._history_tap_records.append(
+            {
+                "obj": obj,
+                "name": name,
+                "original": original,
+                "raw_previous": raw_previous,
+                "restore_delete": restore_delete,
+                "wrapped": wrapper,
+                "kind": kind,
+            }
+        )
+
+    def _install_history_tap(self) -> None:
+        conv_mgr = getattr(self.context, "conversation_manager", None)
+        if conv_mgr is None:
+            return
+        if hasattr(conv_mgr, "update_conversation"):
+            self._install_history_tap_method(
+                conv_mgr, "update_conversation", "update_conversation"
+            )
+        if hasattr(conv_mgr, "add_message_pair"):
+            self._install_history_tap_method(
+                conv_mgr, "add_message_pair", "add_message_pair"
+            )
+        db = getattr(conv_mgr, "db", None)
+        if db is not None and hasattr(db, "update_conversation"):
+            self._install_history_tap_method(
+                db, "update_conversation", "db_update_conversation"
+            )
+
+    def _restore_history_taps(self) -> None:
+        for record in reversed(self._history_tap_records):
+            obj = record["obj"]
+            name = record["name"]
+            try:
+                current = getattr(obj, name)
+                if current is not record["wrapped"]:
+                    continue
+                if record["restore_delete"]:
+                    try:
+                        delattr(obj, name)
+                    except Exception:
+                        setattr(obj, name, record["original"])
+                else:
+                    setattr(obj, name, record["raw_previous"])
+            except Exception:
+                pass
+        self._history_tap_records = []
+
+    async def _on_history_delta(self, update: PreparedUpdate) -> None:
+        try:
+            if not update or not update.runs:
+                return
+            if not self._is_session_matching(update.umo):
+                return
+            for run in update.runs:
+                kept, consumed = self._prepare_startup_suppression(run.entries)
+                if not kept:
+                    continue
+                await self._apply_dialog_delta(
+                    update.umo,
+                    update.cid,
+                    kept,
+                    meta=update.meta,
+                    prev_anchor=run.prev_anchor,
+                    next_anchor=run.next_anchor,
+                )
+                self._consume_startup_suppression(consumed)
+        except Exception as e:
+            logger.error(f"[APLR] 处理实时历史增量失败: {e}", exc_info=True)
+            raise
+
+    async def initialize(self):
+        """插件加载完成后启动官方对话历史实时监听。"""
+        if not self.config.get("realtime_recording", True):
+            return
+        self._history_watcher_initializing = True
+        try:
+            state_dir = self._data_dir if self._data_dir else self.dialog_folder
+            state_path = Path(state_dir) / "APLR_realtime_history_state.json"
+            watcher = HistoryWatcher(
+                username=self.username,
+                ai_name=self.ai_name,
+                state_path=state_path,
+                emit_callback=self._on_history_delta,
+                load_conversation=self._load_core_conversation_for_watcher,
+                logger=logger,
+                timezone=self._get_bot_timezone(),
+            )
+            await watcher.load_state()
+            persisted_cids = set(
+                (watcher._state.get("conversations") or {}).keys()
+            )
+            rows = await asyncio.to_thread(self._scan_core_conversations_sync)
+            if rows is None:
+                logger.error(
+                    "[APLR] 启动时无法完整扫描核心对话数据库，实时监听暂不启动，"
+                    "由 LLM 钩子兜底记录；请检查数据库后重启。"
+                )
+                return
+            now_ts = self._now_local().strftime("%Y-%m-%d %H:%M:%S")
+            await asyncio.to_thread(
+                watcher.prime_baseline_sync,
+                rows,
+                default_timestamp=now_ts,
+            )
+            await watcher.save_state()
+            self._history_watcher = watcher
+            if persisted_cids:
+                watcher.enqueue_many(persisted_cids)
+            self._install_history_tap()
+            self._history_watcher_task = asyncio.create_task(
+                watcher.run(), name="APLR_history_watcher"
+            )
+            self._history_poller_task = asyncio.create_task(
+                self._history_poll_loop(), name="APLR_history_poller"
+            )
+            self.__class__._bg_tasks.extend(
+                [self._history_watcher_task, self._history_poller_task]
+            )
+            self._realtime_watcher_ready = True
+            logger.info(
+                "[APLR] 官方对话历史实时监听已启动（写入拦截 + 只读轮询兜底）。"
+            )
+        except Exception as e:
+            logger.error(f"[APLR] 启动官方对话历史实时监听失败: {e}", exc_info=True)
+            self._realtime_watcher_ready = False
+        finally:
+            self._history_watcher_initializing = False
+            if not self._realtime_watcher_ready:
+                self._startup_hook_fingerprints.clear()
+
+    async def _shutdown_history_watcher(self) -> None:
+        self._realtime_watcher_ready = False
+        self._restore_history_taps()
+        watcher = self._history_watcher
+        if watcher is not None:
+            try:
+                watcher.request_stop()
+            except Exception:
+                pass
+        tasks = [self._history_watcher_task, self._history_poller_task]
+        for task in tasks:
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._history_watcher = None
+        self._history_watcher_task = None
+        self._history_poller_task = None
+
     async def terminate(self):
         """默认不开启: 当插件被卸载/停用时调用，清理模型缓存和向量数据库。不会删除记忆db文件。"""
+        try:
+            await self._shutdown_history_watcher()
+        except Exception as e:
+            logger.warning(f"[APLR] 停止实时历史监听失败: {e}")
         if 0:
             # 1. 清理向量数据库目录
             if hasattr(self, "vector_db_path") and self.vector_db_path.exists():

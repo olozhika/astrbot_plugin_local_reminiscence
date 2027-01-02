@@ -8,8 +8,8 @@
   "realtime_recording": {
     "description": "开启实时监听记录",
     "type": "bool",
-    "hint": "开启后将通过监听 LLM 钩子实时写入聊天记录到 JSON 文件，不再依赖总结时从核心数据库提取。会稍微加大对话时的内存占用。部分平台可能无法正确识别用户名。建议优先【不开启】此功能。",
-    "default": false
+    "hint": "开启后会监听 AstrBot 官方对话历史写入并实时保存聊天记录到 JSON 文件，同时用只读核心数据库轮询兜底。关闭时会根据Astrbot核心数据库进行每日总结。",
+    "default": true
   },
   "memory_db_path": {
     "description": "记忆数据库路径",
@@ -106,7 +106,7 @@
   "auto_recall_threshold": {
     "description": "自动触发记忆最低相关度",
     "type": "float",
-    "hint": "查询级弃权阈值 (0-100)。含中文查询比较 dense_top1 + 0.75 * FTS_top1；纯非中文查询或 FTS 不可用时比较 dense_top1 与阈值减 10。通过后注入整个混合候选池。",
+    "hint": "查询级弃权阈值 (0-100)。数值越大，对相关度要求越高。",
     "default": 66.0
   },
   "encourage_deep_recall": {
@@ -122,15 +122,15 @@
     "default": 0.0
   },
   "max_dialogue_kb_per_summary": {
-    "description": "每日总结单次处理对话量 (KB)",
+    "description": "每日总结单段对话目标预算 (KB)",
     "type": "int",
-    "hint": "当对话量超过此值时，会分段进行总结以保证 AI 表现。",
+    "hint": "按 UTF-8 字节折算为字符目标预算后分段总结；允许最多 20% 软超限。分块会优先在较长时间间隔处切开，但能合并的小段仍会合并，单段超限时在消息边界附近均衡切分并参考相邻消息时间间隔。",
     "default": 40
   },
   "chunk_time_gap_hours": {
-    "description": "分段总结时间间隔阈值 (小时)",
+    "description": "分段总结优先时间间隔阈值 (小时)",
     "type": "float",
-    "hint": "在分段总结时，如果两条消息间隔超过此值，则允许在此处断开。用于避免切断正在进行的事件。默认 1 小时。",
+    "hint": "仅当对话需要切分时，作为优先断点参考：相邻消息间隔超过该值时优先在此处切分；两段合并后不超出上限时仍会合并。连续长对话内部会靠近均衡切分点并偏好较大的相邻间隔。0 表示任何正间隔都可作为优先断点。",
     "default": 1.0
   },
   "weight_time": {

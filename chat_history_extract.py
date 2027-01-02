@@ -1,14 +1,26 @@
-import re
-import os
 import json
-import sqlite3
-import sys
+import os
 import shutil
+import sqlite3
+import threading
 import tempfile
 import time as _time
-from datetime import datetime
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
+
+from .history_parser import (
+    HistoryMessageParser,
+    canonical_json,
+    compute_logical_date,
+    decode_json_unicode,
+    extract_timestamp,
+    history_has_compression_summary,
+    is_synthetic_compression_summary_entry,
+    merge_message_lists,
+    normalize_message_timestamps,
+    tracked_turns,
+)
 
 
 def _open_db_readonly(db_path):
@@ -26,95 +38,175 @@ def _open_db_readonly(db_path):
         raise FileNotFoundError(f"❌ 数据库不存在: {p}")
 
     # Strategy 1: read-only URI (reads WAL if accessible)
+    conn = None
     try:
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=35)
         conn.execute("SELECT 1").fetchone()
         return conn, None
     except Exception:
-        pass
+        _close_db_conn(conn, None)
 
     # Strategy 2: immutable URI (bypasses WAL, reads main file only)
+    conn = None
     try:
         conn = sqlite3.connect(f"file:{p}?immutable=1", uri=True)
         conn.execute("SELECT 1").fetchone()
         return conn, None
     except Exception:
-        pass
+        _close_db_conn(conn, None)
 
     # Strategy 3: copy the database file and read the copy
-    tmp_dir = Path(tempfile.gettempdir())
-    tmp_db = tmp_dir / f"aplr_core_copy_{int(_time.time())}.db"
-    shutil.copy2(p, tmp_db)
-    wal_src = Path(str(p) + "-wal")
-    if wal_src.exists():
-        shutil.copy2(wal_src, Path(str(tmp_db) + "-wal"))
-    shm_src = Path(str(p) + "-shm")
-    if shm_src.exists():
-        shutil.copy2(shm_src, Path(str(tmp_db) + "-shm"))
-
-    conn = sqlite3.connect(str(tmp_db), timeout=35)
+    conn = None
+    tmp_db = None
     try:
+        tmp_dir = Path(tempfile.gettempdir())
+        fd, tmp_name = tempfile.mkstemp(
+            prefix="aplr_core_copy_", suffix=".db", dir=str(tmp_dir)
+        )
+        os.close(fd)
+        tmp_db = Path(tmp_name)
+        shutil.copy2(p, tmp_db)
+        wal_src = Path(str(p) + "-wal")
+        if wal_src.exists():
+            shutil.copy2(wal_src, Path(str(tmp_db) + "-wal"))
+        shm_src = Path(str(p) + "-shm")
+        if shm_src.exists():
+            shutil.copy2(shm_src, Path(str(tmp_db) + "-shm"))
+
+        conn = sqlite3.connect(str(tmp_db), timeout=35)
         conn.execute("SELECT 1").fetchone()
+        return conn, tmp_db
     except Exception as e:
-        conn.close()
-        tmp_db.unlink(missing_ok=True)
+        _close_db_conn(conn, tmp_db)
         raise RuntimeError(f"❌ 无法读取数据库 (tried ro/immutable/copy): {e}")
-    return conn, tmp_db
 
 
 def _close_db_conn(conn, tmp_path=None):
     """Close a connection and clean up temp copy if any."""
-    if conn is None:
-        return
-    try:
-        conn.close()
-    except Exception:
-        pass
-    if tmp_path:
-        Path(tmp_path).unlink(missing_ok=True)
-        Path(str(tmp_path) + "-wal").unlink(missing_ok=True)
-        Path(str(tmp_path) + "-shm").unlink(missing_ok=True)
-
-
-def decode_json_unicode(s):
-    try:
-        return json.loads(s)
-    except Exception:
-        return s
-
-
-def decode_unicode_escapes(s):
-    """
-    将字符串中的 \\uXXXX 转义序列转换为实际 Unicode 字符。
-    针对代理对（Surrogates）进行了特殊处理，避免产生孤立代理导致 UTF-8 编码失败。
-    """
-    if not isinstance(s, str):
-        return s
-
-    def replace_unicode(match):
-        code_str = match.group(1)
+    if conn is not None:
         try:
-            code = int(code_str, 16)
-            # 如果是代理区字符 (U+D800 - U+DFFF)，直接返回原字符串
-            # 避免产生孤立代理导致后续 utf-8 编码报错
-            if 0xD800 <= code <= 0xDFFF:
-                return match.group(0)
-            return chr(code)
-        except ValueError:
-            return match.group(0)
+            conn.close()
+        except Exception:
+            pass
+    if tmp_path:
+        for path in (
+            Path(tmp_path),
+            Path(str(tmp_path) + "-wal"),
+            Path(str(tmp_path) + "-shm"),
+        ):
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
-    return re.sub(r"\\u([0-9a-fA-F]{4})", replace_unicode, s)
+
+def find_historical_group_name(
+    output_dir: Path,
+    target_date: str,
+    target_user_id: str,
+    exclude_path: Path = None,
+) -> str:
+    """Find the nearest non-empty group name for the same session from dialog files.
+
+    Some third-party reminder paths omit ``Group name:``, so the extracted
+    dialog metadata ends up with ``group_name=None``.  Historical files for the
+    same group session usually still contain the name; reuse it read-only.
+    """
+    if not target_user_id:
+        return None
+    folder = Path(output_dir)
+    if not folder.exists():
+        return None
+
+    safe_id = target_user_id.replace(":", "_")
+    exclude = None
+    if exclude_path is not None:
+        try:
+            exclude = Path(exclude_path).resolve()
+        except Exception:
+            exclude = None
+
+    paths = []
+    seen_paths = set()
+    patterns = [
+        f"*_dialog_{safe_id}.json",
+        f"*_proactive_{safe_id}.json",
+    ]
+    for pattern in patterns:
+        for path in folder.glob(pattern):
+            try:
+                resolved = path.resolve()
+            except Exception:
+                resolved = path
+            if resolved in seen_paths or (exclude and resolved == exclude):
+                continue
+            seen_paths.add(resolved)
+            paths.append(path)
+
+    if not paths:
+        return None
+
+    def read_group_name(path: Path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            metadata = data.get("metadata") if isinstance(data, dict) else None
+            if not isinstance(metadata, dict):
+                return None
+            session_id = metadata.get("session_id")
+            if session_id and session_id != target_user_id:
+                return None
+            group_name = metadata.get("group_name")
+            if not isinstance(group_name, str) or not group_name.strip():
+                return None
+            file_date = metadata.get("date") or path.name.split("_", 1)[0]
+            return str(file_date), group_name.strip()
+        except Exception:
+            return None
+
+    if not target_date:
+        for path in sorted(paths, key=lambda item: item.name):
+            found = read_group_name(path)
+            if found:
+                return found[1]
+        return None
+
+    # File names start with the logical date. Scan newest first and stop at
+    # the first valid group name on or before target_date, avoiding reading
+    # every historical JSON file on each summary.
+    fallback = None
+    for path in sorted(paths, key=lambda item: item.name, reverse=True):
+        found = read_group_name(path)
+        if not found:
+            continue
+        file_date, group_name = found
+        if file_date <= target_date:
+            return group_name
+        if fallback is None or file_date < fallback[0]:
+            fallback = (file_date, group_name)
+    return fallback[1] if fallback else None
 
 
-def get_date_key(ts):
-    if ts is None:
-        return "unknown_date"
-    ts_norm = ts.replace(" ", "T")
+def _read_conversation_rows(conn, target_user_id):
+    cursor = conn.cursor()
     try:
-        dt = datetime.fromisoformat(ts_norm)
-        return dt.date().isoformat()
-    except Exception:
-        return ts.split(" ")[0].split("T")[0]
+        if target_user_id:
+            cursor.execute(
+                "SELECT conversation_id, content FROM conversations WHERE user_id = ?",
+                (target_user_id,),
+            )
+        else:
+            cursor.execute("SELECT conversation_id, content FROM conversations")
+    except sqlite3.OperationalError:
+        # Older core DB schemas/tests may not have conversation_id yet.
+        if target_user_id:
+            cursor.execute(
+                "SELECT NULL AS conversation_id, content FROM conversations WHERE user_id = ?",
+                (target_user_id,),
+            )
+        else:
+            cursor.execute("SELECT NULL AS conversation_id, content FROM conversations")
+    return cursor.fetchall()
 
 
 def clean_dialogue_with_different_limits(
@@ -128,11 +220,16 @@ def clean_dialogue_with_different_limits(
     target_date=None,
     target_user_id=None,
     day_boundary_config: dict = None,
+    merge_existing: bool = False,
+    timezone: str | None = None,
+    include_compression_summary: bool = False,
 ):
     """从 AstrBot 核心数据库提取对话并按日期输出 dialog 文件。
 
     返回值: int —— 实际输出到文件的消息条数（0 表示该用户在该日无记录）。
     异常: db_path 不存在或 SQL 执行失败时抛出异常，绝不静默失败。
+    ``include_compression_summary`` 仅在未开启实时记录时使用，将压缩摘要
+    作为带标记的合成对话条目保留，避免每日总结缺失被压缩的信息。
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -157,14 +254,7 @@ def clean_dialogue_with_different_limits(
     conn, tmp_db_path = _open_db_readonly(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        cursor = conn.cursor()
-        if target_user_id:
-            cursor.execute(
-                "SELECT content FROM conversations WHERE user_id = ?", (target_user_id,)
-            )
-        else:
-            cursor.execute("SELECT content FROM conversations")
-        rows = cursor.fetchall()
+        rows = _read_conversation_rows(conn, target_user_id)
     except Exception as e:
         raise RuntimeError(f"❌ 读取数据库失败: {e}")
     finally:
@@ -174,281 +264,203 @@ def clean_dialogue_with_different_limits(
         print(f"⚠️ 没有找到用户 {target_user_id} 的聊天记录")
         return 0
 
-    daily_txt = defaultdict(list)
     daily_json = defaultdict(list)
     daily_meta = defaultdict(dict)
 
-    def extract_timestamp(text):
-        if not text:
-            return None
-        match = re.search(r"Current datetime:\s*([0-9:\-\sT]+)\s*\(.*?\)", text)
-        if match:
-            return match.group(1).strip()
-        match = re.search(r"triggered at\s*([0-9:\-\sT\.\+]+)", text)
-        if match:
-            return match.group(1).strip()
-        return None
-
-    def extract_nickname(text):
-        if not text:
-            return None
-        match = re.search(r"Nickname:\s*([^\n\r,<>]+)", text, re.IGNORECASE)
-        return match.group(1).strip() if match else None
-
-    def extract_group_name(text):
-        if not text:
-            return None
-        match = re.search(r"Group name:\s*([^\n\r,<>]+)", text, re.IGNORECASE)
-        return match.group(1).strip() if match else None
-
-    def is_metadata_block(text):
-        return "<system_reminder>" in text
-
-    # 错误关键词列表（按长度降序，优先匹配更具体的）
-    error_keywords = [
-        "permission denied",
-        "cannot open directory",
-        "unable to",
-        "command not found",
-        "no such file",
-        "is a directory",
-        "not a directory",
-        "invalid",
-        "exception",
-        "traceback",
-        "error",
-        "fail",
-        "denied",
-    ]
-    error_re = re.compile(
-        "|".join(re.escape(kw) for kw in error_keywords), re.IGNORECASE
-    )
-
     for row in rows:
+        cid = row["conversation_id"] if "conversation_id" in row.keys() else None
         row_content = decode_json_unicode(row["content"])
+        if isinstance(row_content, str):
+            try:
+                row_content = json.loads(row_content)
+            except Exception:
+                continue
         if not isinstance(row_content, list):
             continue
 
-        initial_timestamp = None
-        for turn in row_content:
-            cs = turn.get("content")
-            if isinstance(cs, list):
-                for b in cs:
-                    t = b.get("text", "") if isinstance(b, dict) else str(b)
-                    initial_timestamp = extract_timestamp(t)
-                    if initial_timestamp:
-                        break
-            elif isinstance(cs, str):
-                initial_timestamp = extract_timestamp(cs)
-            if initial_timestamp:
-                break
+        row_compressed = history_has_compression_summary(row_content)
+        if row_compressed and target_date:
+            daily_meta[target_date]["compression_summary_detected"] = True
+        initial_timestamp = extract_timestamp(
+            canonical_json(row_content), timezone_name=timezone
+        )
+        parser = HistoryMessageParser(
+            username=username,
+            ai_name=ai_name,
+            max_user_chars=max_user_chars,
+            max_assistant_chars=max_assistant_chars,
+            skip_cron_notes=True,
+            include_compression_summary=include_compression_summary,
+            timezone=timezone,
+        )
+        parser.reset(initial_timestamp)
 
-        timestamp = initial_timestamp
-        for turn in row_content:
-            role = turn.get("role")
-            contents = turn.get("content")
-            tool_calls = turn.get("tool_calls")
-
-            if not role:
-                continue
-            if contents is None and not tool_calls:
-                continue
-
-            text_messages = []
-            turn_nickname = None
-            turn_group_name = None
-
-            def process_content_item(item):
-                nonlocal timestamp, turn_nickname, turn_group_name
-                is_think = False
-                if isinstance(item, str):
-                    text = item
-                elif isinstance(item, dict):
-                    item_type = item.get("type")
-                    if item_type in ["text", "plain"]:
-                        text = item.get("text", "")
-                    elif item_type == "think":
-                        text = item.get("think", "")
-                        is_think = True
+        for turn in tracked_turns(row_content):
+            entries, turn_meta = parser.parse_turn(turn)
+            if entries and all(
+                is_synthetic_compression_summary_entry(entry)
+                for entry in entries
+            ):
+                for entry in entries:
+                    entry = dict(entry)
+                    if not entry.get("timestamp"):
+                        if not target_date:
+                            continue
+                        entry["timestamp"] = f"{target_date} 00:00:00"
+                        entry_date_key = target_date
+                        entry_excluded = False
                     else:
-                        return
-                else:
-                    return
-                ts = extract_timestamp(text)
-                if ts:
-                    timestamp = ts
-                nick = extract_nickname(text)
-                if nick:
-                    turn_nickname = nick
-                gname = extract_group_name(text)
-                if gname:
-                    turn_group_name = gname
-                if not is_metadata_block(text):
-                    if is_think:
-                        if text.strip():
-                            text_messages.append(f"(思考: {text.strip()})")
-                    else:
-                        marker = "I finished this job, here is the result:"
-                        if marker in text:
-                            text = text.split(marker, 1)[1]
-                        if text.strip():
-                            text_messages.append(text.strip())
-
-            def process_tool_calls_for_actions(calls):
-                if not isinstance(calls, list):
-                    return []
-                actions = []
-                for call in calls:
-                    func = call.get("function", {})
-                    name = func.get("name", "unknown")
-                    args_str = func.get("arguments", "{}")
-                    # 解码 Unicode 转义序列（如 \u83b7 -> 获）
-                    args_str = decode_unicode_escapes(args_str)
-                    # 截断过长的参数
-                    if len(args_str) > 200:
-                        args_preview = args_str[:200] + "..."
-                    else:
-                        args_preview = args_str
-                    action_desc = f"(操作: 调用函数: {name}({args_preview}))"
-                    actions.append((call.get("id"), action_desc))
-                return actions
-
-            if isinstance(contents, list):
-                for block in contents:
-                    process_content_item(block)
-            elif isinstance(contents, str):
-                process_content_item(contents)
-
-            final_text = "\n".join(text_messages).strip()
-
-            is_excluded = False
-            if timestamp and has_boundary:
-                try:
-                    ts_norm = timestamp.replace(" ", "T")
-                    dt = datetime.fromisoformat(ts_norm)
-                    # 检查排除窗口：[boundary, boundary + 10min) 范围内不予记录
-                    dt_mins = dt.hour * 60 + dt.minute
-                    boundary_mins = h * 60 + m
-                    diff = (dt_mins - boundary_mins) % 1440
-                    if 0 <= diff < 10:
-                        is_excluded = True
-
-                    if not is_excluded:
-                        # 计算逻辑日期
-                        boundary_dt = dt.replace(
-                            hour=h, minute=m, second=0, microsecond=0
+                        entry_date_key, entry_excluded = compute_logical_date(
+                            entry.get("timestamp"),
+                            h,
+                            m,
+                            has_boundary,
+                            timezone_name=timezone,
                         )
-                        from datetime import timedelta
-
-                        if dt < boundary_dt:
-                            t_start = boundary_dt - timedelta(days=1)
-                        else:
-                            t_start = boundary_dt
-                        t_mid = t_start + timedelta(hours=12)
-                        date_key = t_mid.date().isoformat()
-                except Exception:
-                    date_key = get_date_key(timestamp) if timestamp else "unknown_date"
-            else:
-                date_key = get_date_key(timestamp) if timestamp else "unknown_date"
-
-            if is_excluded:
+                    if entry_excluded:
+                        continue
+                    if target_date and entry_date_key != target_date:
+                        continue
+                    if cid:
+                        entry["conversation_id"] = str(cid)
+                    daily_json[entry_date_key].append(entry)
+                    if row_compressed:
+                        daily_meta[entry_date_key][
+                            "compression_summary_detected"
+                        ] = True
                 continue
 
-            if target_date and date_key != target_date:
+            turn_ts = turn_meta.get("timestamp") or parser.timestamp
+            turn_date_key, turn_excluded = compute_logical_date(
+                turn_ts, h, m, has_boundary, timezone_name=timezone
+            )
+            if turn_excluded:
                 continue
-
-            if turn_nickname:
-                daily_meta[date_key]["nickname"] = turn_nickname
-            if turn_group_name:
-                daily_meta[date_key]["group_name"] = turn_group_name
-
-            # assistant 普通文本
-            if role == "assistant" and final_text:
-                if len(final_text) <= max_assistant_chars:
-                    daily_txt[date_key].append(f"[{timestamp}] {ai_name}: {final_text}")
-                    daily_json[date_key].append(
-                        {"timestamp": timestamp, "role": ai_name, "content": final_text}
-                    )
-
-            # assistant 工具调用（行动记录）
-            if role == "assistant" and tool_calls:
-                actions_with_id = process_tool_calls_for_actions(tool_calls)
-                for tool_call_id, action_desc in actions_with_id:
-                    if len(action_desc) <= max_assistant_chars:
-                        daily_txt[date_key].append(
-                            f"[{timestamp}] {ai_name}: {action_desc}"
-                        )
-                        daily_json[date_key].append(
-                            {
-                                "timestamp": timestamp,
-                                "role": ai_name,
-                                "content": action_desc,
-                            }
-                        )
-
-            # tool 消息：只提取错误关键词
-            if role == "tool":
-                tool_content = ""
-                if isinstance(contents, str):
-                    tool_content = contents
-                elif isinstance(contents, list):
-                    parts = []
-                    for block in contents:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            parts.append(block.get("text", ""))
-                        elif isinstance(block, str):
-                            parts.append(block)
-                    tool_content = "\n".join(parts)
-                else:
-                    tool_content = str(contents) if contents else ""
-
-                if tool_content:
-                    match = error_re.search(tool_content)
-                    if match:
-                        keyword = match.group(0).strip()
-                        error_msg = f"(操作失败: {keyword})"
-                        daily_txt[date_key].append(
-                            f"[{timestamp}] {ai_name}: {error_msg}"
-                        )
-                        daily_json[date_key].append(
-                            {
-                                "timestamp": timestamp,
-                                "role": ai_name,
-                                "content": error_msg,
-                            }
-                        )
+            if target_date and turn_date_key != target_date:
                 continue
+            if turn_meta.get("nickname"):
+                daily_meta[turn_date_key]["nickname"] = turn_meta["nickname"]
+            if turn_meta.get("group_name"):
+                daily_meta[turn_date_key]["group_name"] = turn_meta["group_name"]
 
-            # user 消息
-            if role == "user" and final_text:
-                if final_text == "Output your last task result below.":
+            for entry in entries:
+                entry = dict(entry)
+                entry_date_key, entry_excluded = compute_logical_date(
+                    entry.get("timestamp"),
+                    h,
+                    m,
+                    has_boundary,
+                    timezone_name=timezone,
+                )
+                if entry_excluded:
                     continue
-                current_username = turn_nickname if turn_nickname else username
-                if len(final_text) <= max_user_chars:
-                    daily_txt[date_key].append(
-                        f"[{timestamp}] {current_username}: {final_text}"
-                    )
-                    daily_json[date_key].append(
-                        {
-                            "timestamp": timestamp,
-                            "role": current_username,
-                            "content": final_text,
-                        }
-                    )
+                if target_date and entry_date_key != target_date:
+                    continue
+                if cid:
+                    entry["conversation_id"] = str(cid)
+                daily_json[entry_date_key].append(entry)
+                if row_compressed:
+                    daily_meta[entry_date_key]["compression_summary_detected"] = True
 
-    # 输出文件
     extracted_count = 0
-    for date_key, messages in daily_json.items():
-        if not messages:
-            continue
+    date_keys = list(daily_json.keys())
+    if (
+        merge_existing
+        and target_date
+        and target_date not in daily_json
+        and daily_meta.get(target_date, {}).get("compression_summary_detected")
+    ):
+        date_keys.append(target_date)
+
+    for date_key in date_keys:
+        new_messages = daily_json.get(date_key, [])
 
         safe_user_id = target_user_id.replace(":", "_") if target_user_id else ""
         output_txt = output_dir / f"{date_key}_dialog_{safe_user_id}.txt"
         output_json = output_dir / f"{date_key}_dialog_{safe_user_id}.json"
 
+        if not new_messages:
+            # No new core messages for this date, but a compressed core history
+            # row still affects an existing realtime dialog file (pre-compression
+            # messages may only survive there). Persist the warning flag.
+            if merge_existing and output_json.exists():
+                try:
+                    with open(output_json, "r", encoding="utf-8") as f:
+                        existing_data = json.load(f)
+                    if isinstance(existing_data, dict):
+                        metadata = existing_data.get("metadata")
+                        if not isinstance(metadata, dict):
+                            metadata = {}
+                        metadata["compression_summary_detected"] = True
+                        existing_data["metadata"] = metadata
+                        existing_conversations = normalize_message_timestamps(
+                            existing_data.get("conversations") or [],
+                            timezone,
+                        )
+                        if not include_compression_summary:
+                            existing_conversations = [
+                                msg
+                                for msg in existing_conversations
+                                if not is_synthetic_compression_summary_entry(msg)
+                            ]
+                        existing_data["conversations"] = existing_conversations
+                        with open(
+                            output_json, "w", encoding="utf-8", errors="replace"
+                        ) as f:
+                            json.dump(existing_data, f, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    print(f"⚠️ 更新压缩标记失败 ({output_json}): {e}")
+            continue
+
+        existing_data = None
+        existing_messages = []
+        base_meta = {}
+        if merge_existing and output_json.exists():
+            try:
+                with open(output_json, "r", encoding="utf-8") as f:
+                    existing_data = json.load(f)
+                if isinstance(existing_data, dict):
+                    existing_messages = existing_data.get("conversations") or []
+                    if not isinstance(existing_messages, list):
+                        existing_messages = []
+                    base_meta = existing_data.get("metadata") or {}
+                    if not isinstance(base_meta, dict):
+                        base_meta = {}
+                    existing_messages = normalize_message_timestamps(
+                        existing_messages, timezone
+                    )
+            except Exception:
+                existing_data = None
+                existing_messages = []
+                base_meta = {}
+
+        new_summary_cids = {
+            msg.get("conversation_id")
+            for msg in new_messages
+            if is_synthetic_compression_summary_entry(msg)
+        }
+        filtered_existing = []
+        for msg in existing_messages:
+            if is_synthetic_compression_summary_entry(msg):
+                if not include_compression_summary:
+                    continue
+                if msg.get("conversation_id") in new_summary_cids:
+                    continue
+            filtered_existing.append(msg)
+        existing_messages = filtered_existing
+        merged_messages = merge_message_lists(existing_messages, new_messages)
+
         meta_info = daily_meta.get(date_key, {})
-        group_name = meta_info.get("group_name")
-        nickname = meta_info.get("nickname")
+        group_name = (
+            base_meta.get("group_name")
+            if isinstance(base_meta, dict) and base_meta.get("group_name")
+            else meta_info.get("group_name")
+        )
+        nickname = (
+            base_meta.get("nickname")
+            if isinstance(base_meta, dict) and base_meta.get("nickname")
+            else meta_info.get("nickname")
+        )
 
         # Session ID 格式为: connector:chat_type:specific_id
         # chat_type 包含 GroupMessage (群聊) 或 FriendMessage (私聊)
@@ -459,6 +471,14 @@ def clean_dialogue_with_different_limits(
             if target_user_id and ":" in target_user_id
             else (target_user_id or "")
         )
+
+        if not group_name and is_group_by_session:
+            group_name = find_historical_group_name(
+                output_dir,
+                date_key,
+                target_user_id,
+                exclude_path=output_json,
+            )
 
         if group_name:
             chat_type_desc = f"群聊 - {group_name}"
@@ -472,6 +492,9 @@ def clean_dialogue_with_different_limits(
         elif is_friend_by_session:
             chat_type_desc = f"私聊 - ID: {specific_id}"
             chat_type_val = "private"
+        elif base_meta.get("chat_type") in ("group", "private"):
+            chat_type_val = base_meta.get("chat_type")
+            chat_type_desc = "未提供场景元数据的对话记录"
         else:
             chat_type_desc = "未提供场景元数据的对话记录"
             chat_type_val = "private"
@@ -485,26 +508,37 @@ def clean_dialogue_with_different_limits(
             "",
         ]
 
+        txt_lines = [
+            f"[{msg.get('timestamp', '')}] {msg.get('role', 'unknown')}: {msg.get('content', '')}"
+            for msg in merged_messages
+        ]
         with open(output_txt, "w", encoding="utf-8", errors="replace") as f:
-            f.write("".join(header_lines) + "\n".join(daily_txt[date_key]))
+            f.write("".join(header_lines) + "\n".join(txt_lines))
 
-        metadata = {
-            "date": date_key,
-            "total_messages": len(daily_json[date_key]),
-            "platform": platform,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "session_id": target_user_id,
-            "chat_type": chat_type_val,
-            "group_name": group_name,
-            "nickname": nickname,
-        }
+        metadata = dict(base_meta) if isinstance(base_meta, dict) else {}
+        metadata.update(
+            {
+                "date": date_key,
+                "total_messages": len(merged_messages),
+                "platform": base_meta.get("platform") or platform,
+                "compression_summary_detected": bool(
+                    meta_info.get("compression_summary_detected")
+                    or base_meta.get("compression_summary_detected")
+                ),
+                "session_id": base_meta.get("session_id") or target_user_id,
+                "chat_type": chat_type_val,
+                "group_name": group_name,
+                "nickname": nickname,
+            }
+        )
+        metadata.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
 
-        json_output = {"metadata": metadata, "conversations": daily_json[date_key]}
+        json_output = {"metadata": metadata, "conversations": merged_messages}
 
         with open(output_json, "w", encoding="utf-8", errors="replace") as f:
             json.dump(json_output, f, ensure_ascii=False, indent=2)
 
-        extracted_count += len(messages)
+        extracted_count += len(new_messages)
         print(f"📄 已输出：{output_json}")
 
     return extracted_count
